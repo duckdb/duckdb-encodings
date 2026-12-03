@@ -1,0 +1,13 @@
+[package]
+name = "encodings_wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "encodings"
+crate-type = ["staticlib"]
+
+[dependencies]
+duckdb-neo.workspace = true
+encodings_core.workspace = true
