@@ -1,7 +1,7 @@
 //! A conversion table of an encoding, with the indexes it is decoded and encoded with.
 //!
-//! Decoding prefers the longest byte sequence of the table that matches, and passes a byte that starts no sequence
-//! through as is. Single bytes are found with one array lookup, runs of ASCII that decode to themselves are copied
+//! Decoding prefers the longest byte sequence of the table that matches. An ASCII byte that starts no sequence is
+//! passed through as is, and any other such byte is an error, so decoding always produces valid UTF-8. Single bytes are found with one array lookup, runs of ASCII that decode to themselves are copied
 //! 8 bytes at a time, and two byte sequences have a lookup table per lead byte; longer sequences are searched among
 //! the entries that share their lead byte.
 
@@ -14,7 +14,7 @@ pub const MAX_VALUE_LENGTH: usize = 4;
 const LOW_BITS: u64 = 0x0101_0101_0101_0101;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 
-/// A byte sequence of an encoding and the UTF-8 character it decodes to.
+/// A byte sequence of an encoding and the character it decodes to, stored as UTF-8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     key: [u8; MAX_KEY_LENGTH],
@@ -24,20 +24,17 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Panics unless the key has 1 to 8 bytes and the value 1 to 4.
-    pub fn new(key: &[u8], value: &[u8]) -> Self {
-        assert!(
-            (1..=MAX_KEY_LENGTH).contains(&key.len())
-                && (1..=MAX_VALUE_LENGTH).contains(&value.len())
-        );
+    /// Panics unless the key has 1 to 8 bytes.
+    pub fn new(key: &[u8], value: char) -> Self {
+        assert!((1..=MAX_KEY_LENGTH).contains(&key.len()));
         let mut entry = Entry {
             key: [0; MAX_KEY_LENGTH],
             value: [0; MAX_VALUE_LENGTH],
             key_len: key.len() as u8,
-            value_len: value.len() as u8,
+            value_len: value.len_utf8() as u8,
         };
         entry.key[..key.len()].copy_from_slice(key);
-        entry.value[..value.len()].copy_from_slice(value);
+        value.encode_utf8(&mut entry.value);
         entry
     }
 
@@ -45,9 +42,17 @@ impl Entry {
         &self.key[..self.key_len as usize]
     }
 
+    /// The UTF-8 encoding of the character.
     pub fn value(&self) -> &[u8] {
         &self.value[..self.value_len as usize]
     }
+}
+
+/// A byte of the input that is not ASCII and starts no byte sequence of the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnmappedByte {
+    pub offset: usize,
+    pub byte: u8,
 }
 
 /// The inverse of a table: the entries sorted by their UTF-8 value, with a range per first byte. Of several byte
@@ -67,7 +72,8 @@ pub struct CharMap {
     /// Per lead byte, the range of multi-byte entries that start with it
     multi_begin: [u32; 256],
     multi_end: [u32; 256],
-    /// What a byte that starts no multi-byte sequence decodes to: its single byte entry, or the byte itself
+    /// What a byte that starts no multi-byte sequence decodes to: its single byte entry, or for ASCII the byte
+    /// itself. A length of 0 marks a byte without either.
     single_value: [[u8; MAX_VALUE_LENGTH]; 256],
     single_len: [u8; 256],
     /// The ASCII bytes that decode to themselves
@@ -138,7 +144,8 @@ impl CharMap {
                     single_value[byte][..value.len()].copy_from_slice(value);
                     single_len[byte] = value.len() as u8;
                 }
-                None => single_value[byte][0] = byte as u8,
+                None if byte < 0x80 => single_value[byte][0] = byte as u8,
+                None => single_len[byte] = 0,
             }
             if byte >= 0x80 {
                 continue;
@@ -209,11 +216,16 @@ impl CharMap {
         input_len * self.max_output_bytes
     }
 
-    /// Decodes a prefix of `input` into `output` and returns how many bytes were consumed and written. Unless
-    /// `is_last` is set, a character that may be incomplete at the end of the input is left unconsumed.
+    /// Decodes a prefix of `input` into `output` and returns how many bytes were consumed, and the decoded text.
+    /// Unless `is_last` is set, a character that may be incomplete at the end of the input is left unconsumed.
     ///
     /// Panics if `output` is shorter than [`Self::decode_capacity`].
-    pub fn decode_prefix(&self, input: &[u8], is_last: bool, output: &mut [u8]) -> (usize, usize) {
+    pub fn decode_prefix<'o>(
+        &self,
+        input: &[u8],
+        is_last: bool,
+        output: &'o mut [u8],
+    ) -> Result<(usize, &'o str), UnmappedByte> {
         assert!(output.len() >= self.decode_capacity(input.len()));
         // A character that starts in the last lookup_bytes - 1 bytes may continue in the next input
         let decode_end = if is_last {
@@ -253,13 +265,22 @@ impl CharMap {
                 }
                 None => {
                     let len = self.single_len[first] as usize;
+                    if len == 0 {
+                        return Err(UnmappedByte {
+                            offset: pos,
+                            byte: input[pos],
+                        });
+                    }
                     output[out..out + len].copy_from_slice(&self.single_value[first][..len]);
                     out += len;
                     pos += 1;
                 }
             }
         }
-        (pos, out)
+        let decoded = &output[..out];
+        debug_assert!(std::str::from_utf8(decoded).is_ok());
+        // SAFETY: the output only holds ASCII bytes and the UTF-8 encodings of the entries' characters.
+        Ok((pos, unsafe { std::str::from_utf8_unchecked(decoded) }))
     }
 
     /// The longest multi-byte entry that `input` starts with.
@@ -371,31 +392,34 @@ impl CharMap {
 mod tests {
     use super::*;
 
-    fn charmap(pairs: &[(&[u8], &str)]) -> CharMap {
+    fn charmap(pairs: &[(&[u8], char)]) -> CharMap {
         let mut entries: Vec<Entry> = pairs
             .iter()
-            .map(|(key, value)| Entry::new(key, value.as_bytes()))
+            .map(|&(key, value)| Entry::new(key, value))
             .collect();
         entries.sort_by(|a, b| a.key().cmp(b.key()));
         CharMap::new(entries)
     }
 
-    fn decode(map: &CharMap, input: &[u8], is_last: bool) -> (usize, Vec<u8>) {
+    fn decode(map: &CharMap, input: &[u8], is_last: bool) -> Result<(usize, String), UnmappedByte> {
         let mut output = vec![0; map.decode_capacity(input.len())];
-        let (consumed, written) = map.decode_prefix(input, is_last, &mut output);
-        output.truncate(written);
-        (consumed, output)
+        map.decode_prefix(input, is_last, &mut output)
+            .map(|(consumed, decoded)| (consumed, decoded.to_owned()))
+    }
+
+    fn unmapped(offset: usize, byte: u8) -> Result<(usize, String), UnmappedByte> {
+        Err(UnmappedByte { offset, byte })
     }
 
     /// A Shift-JIS like table: two byte characters, and ASCII bytes that do not decode to themselves.
     fn sjis() -> CharMap {
         charmap(&[
-            (b"\x5c", "¥"),
-            (b"\x7e", "‾"),
-            (b"\x61", "a"),
-            (b"\x62", "b"),
-            (b"\x93\xfa", "日"),
-            (b"\x96\x7b", "本"),
+            (b"\x5c", '¥'),
+            (b"\x7e", '‾'),
+            (b"\x61", 'a'),
+            (b"\x62", 'b'),
+            (b"\x93\xfa", '日'),
+            (b"\x96\x7b", '本'),
         ])
     }
 
@@ -404,29 +428,25 @@ mod tests {
         let map = sjis();
         assert_eq!(
             decode(&map, b"a\x93\xfab\x5c\x7e", true),
-            (6, "a日b¥‾".as_bytes().to_vec())
+            Ok((6, "a日b¥‾".into()))
         );
     }
 
     #[test]
-    fn passes_bytes_without_entry_through() {
-        let map = charmap(&[(b"\x80", "€")]);
-        assert_eq!(
-            decode(&map, b"\x80\x81z", true),
-            (3, b"\xe2\x82\xac\x81z".to_vec())
-        );
+    fn passes_only_ascii_without_entry_through() {
+        let map = charmap(&[(b"\x80", '€')]);
+        assert_eq!(decode(&map, b"\x80z\n", true), Ok((3, "€z\n".into())));
+        assert_eq!(decode(&map, b"\x80z\x81", true), unmapped(2, 0x81));
     }
 
     #[test]
     fn leaves_an_incomplete_character_unconsumed() {
         let map = sjis();
-        assert_eq!(decode(&map, b"aa\x93", false), (2, b"aa".to_vec()));
-        assert_eq!(
-            decode(&map, b"aa\x93\xfa", false),
-            (4, "aa日".as_bytes().to_vec())
-        );
-        // A lead byte without its second byte at the end of the input decodes on its own
-        assert_eq!(decode(&map, b"aa\x93", true), (3, b"aa\x93".to_vec()));
+        assert_eq!(decode(&map, b"aa\x93", false), Ok((2, "aa".into())));
+        assert_eq!(decode(&map, b"aa\x93\xfa", false), Ok((4, "aa日".into())));
+        // At the end of the input, a lead byte without its second byte has no mapping
+        assert_eq!(decode(&map, b"aa\x93", true), unmapped(2, 0x93));
+        assert_eq!(decode(&map, b"a\x93\x30b", true), unmapped(1, 0x93));
     }
 
     #[test]
@@ -437,45 +457,41 @@ mod tests {
             input.push(0x5c);
             input.extend_from_slice(&[b'b'; 9]);
             let expected = format!("{}¥{}", "a".repeat(n), "b".repeat(9));
-            assert_eq!(
-                decode(&map, &input, true),
-                (input.len(), expected.into_bytes())
-            );
+            assert_eq!(decode(&map, &input, true), Ok((input.len(), expected)));
         }
     }
 
     #[test]
     fn copies_words_only_with_few_exceptions() {
-        let pairs: Vec<(Vec<u8>, String)> = (0..6u8)
-            .map(|i| (vec![b'0' + i], ((b'A' + i) as char).to_string()))
-            .collect();
-        let pairs: Vec<(&[u8], &str)> = pairs
+        let pairs: Vec<([u8; 1], char)> =
+            (0..6u8).map(|i| ([b'0' + i], (b'A' + i) as char)).collect();
+        let pairs: Vec<(&[u8], char)> = pairs
             .iter()
-            .map(|(k, v)| (k.as_slice(), v.as_str()))
+            .map(|(key, value)| (key.as_slice(), *value))
             .collect();
         let map = charmap(&pairs);
         assert!(!map.copy_ascii_words);
         assert_eq!(
-            decode(&map, b"xxxxxxxxx012345", true).1,
-            b"xxxxxxxxxABCDEF".to_vec()
+            decode(&map, b"xxxxxxxxx012345", true),
+            Ok((15, "xxxxxxxxxABCDEF".into()))
         );
     }
 
     #[test]
     fn prefers_the_longest_sequence() {
-        let map = charmap(&[(b"\x81\x30", "x"), (b"\x81\x30\x81\x30", "Ā"), (b"a", "a")]);
+        let map = charmap(&[(b"\x81\x30", 'x'), (b"\x81\x30\x81\x30", 'Ā'), (b"a", 'a')]);
         assert_eq!(
             decode(&map, b"a\x81\x30\x81\x30a", true),
-            (6, "aĀa".as_bytes().to_vec())
+            Ok((6, "aĀa".into()))
         );
-        assert_eq!(decode(&map, b"\x81\x30\x81", true), (3, b"x\x81".to_vec()));
+        assert_eq!(decode(&map, b"\x81\x30\x81", true), unmapped(2, 0x81));
         // Unless it is the last input, the last 3 bytes may start a 4 byte sequence
-        assert_eq!(decode(&map, b"\x81\x30\x81", false), (0, Vec::new()));
+        assert_eq!(decode(&map, b"\x81\x30\x81", false), Ok((0, String::new())));
     }
 
     #[test]
     fn encodes_with_the_smallest_key() {
-        let map = charmap(&[(b"\x41", "A"), (b"\x93\xfa", "日"), (b"\xfa\x00", "日")]);
+        let map = charmap(&[(b"\x41", 'A'), (b"\x93\xfa", '日'), (b"\xfa\x00", '日')]);
         let mut output = Vec::new();
         assert_eq!(map.encode("A日A".as_bytes(), &mut output), Ok(()));
         assert_eq!(output, b"\x41\x93\xfa\x41");

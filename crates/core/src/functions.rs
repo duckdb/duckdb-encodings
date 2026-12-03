@@ -5,8 +5,9 @@
 //!   stream, leaving an incomplete trailing character unconsumed unless `is_last` is set. `read_csv` decodes with it.
 //! - `"<name>"(string VARCHAR) -> BLOB` encodes the input.
 //!
-//! A byte without a mapping is passed through as is, as DuckDB's own decoders do, so a decoded VARCHAR is not
-//! necessarily valid UTF-8. The values are therefore read and written as bytes rather than as `str`.
+//! Decoding fails on a byte that is not ASCII and has no mapping, while ASCII without a mapping is passed through as
+//! is, so the decoded VARCHAR is always valid UTF-8. Encoding reads its input as bytes, so that a VARCHAR that is not
+//! valid UTF-8 makes it fail rather than panic.
 
 use duckdb_neo::{
     AsDuckDB, DuckDBType, Result,
@@ -19,7 +20,7 @@ use duckdb_neo::{
     scalar::{ScalarBindCallbacks, ScalarCallbacks, ScalarFunctionBuilder, ScalarInitCallbacks},
     signature::{FunctionParameter, SignatureBuilder},
     types::BlobValue,
-    vector::{DuckDBBytes, RowWriter, Unknown, Vector, VectorWriter},
+    vector::{RowWriter, Unknown, Vector},
 };
 
 use crate::charmap::CharMap;
@@ -126,42 +127,30 @@ fn register_name(
     .register(extension)
 }
 
-/// Decodes into `buffer`, which is resized to fit, and returns the number of bytes consumed and written.
-fn decode(
+/// Decodes into `buffer`, which is resized to fit, and returns the number of bytes consumed and the decoded text.
+fn decode<'b>(
+    encoding: Encoding,
     charmap: &CharMap,
     input: &[u8],
     is_last: bool,
-    buffer: &mut Vec<u8>,
-) -> Result<(usize, usize)> {
+    buffer: &'b mut Vec<u8>,
+) -> Result<(usize, &'b str)> {
     buffer.resize(charmap.decode_capacity(input.len()), 0);
-    let (consumed, written) = charmap.decode_prefix(input, is_last, buffer);
-    if u32::try_from(written).is_err() {
+    let (consumed, decoded) =
+        charmap
+            .decode_prefix(input, is_last, buffer)
+            .map_err(|unmapped| {
+                Error::invalid_input(format!(
+                    "Could not decode the byte 0x{:02X} at byte {} in {}",
+                    unmapped.byte, unmapped.offset, encoding.name
+                ))
+            })?;
+    if u32::try_from(decoded.len()).is_err() {
         return Err(Error::invalid_input(
             "The decoded string exceeds the maximum string length",
         ));
     }
-    Ok((consumed, written))
-}
-
-/// Stores bytes in a VARCHAR row without checking them for UTF-8: neo only writes `str` to VARCHAR.
-fn set_varchar_bytes(
-    writer: &mut VectorWriter<'_, String>,
-    row: usize,
-    value: &[u8],
-) -> Result<()> {
-    if row >= writer.len() {
-        return Err(Error::invalid_input(format!(
-            "row {row} is out of bounds of {} rows",
-            writer.len()
-        )));
-    }
-    let slots = writer.as_mut_ptr().cast::<DuckDBBytes<'_>>();
-    let bytes = DuckDBBytes::new(writer.arena()?, value)?;
-    // SAFETY: the row is in bounds of the flat, writable vector, and the bytes are stored in its arena.
-    unsafe {
-        slots.add(row).write(bytes);
-        writer.set_row_validity(row, true)
-    }
+    Ok((consumed, decoded))
 }
 
 /// Every worker keeps the buffer it decodes or encodes into.
@@ -230,8 +219,8 @@ impl ScalarCallbacks for DecodeAll {
                 writer.set_null(row)?;
                 continue;
             };
-            let (_, written) = decode(charmap, blob, true, buffer)?;
-            set_varchar_bytes(&mut writer, row, &buffer[..written])?;
+            let (_, decoded) = decode(self.0, charmap, blob, true, buffer)?;
+            writer.set(row, decoded)?;
         }
         Ok(())
     }
@@ -262,8 +251,8 @@ impl ScalarCallbacks for DecodeStream {
                 writer.set_null(row)?;
                 continue;
             };
-            let (consumed, written) = decode(charmap, blob, last, buffer)?;
-            set_varchar_bytes(&mut writer.decoded, row, &buffer[..written])?;
+            let (consumed, decoded) = decode(self.0, charmap, blob, last, buffer)?;
+            writer.decoded.set(row, decoded)?;
             writer.consumed.set(row, &(consumed as i64))?;
             writer.set_valid(row)?;
         }

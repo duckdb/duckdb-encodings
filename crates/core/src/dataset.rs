@@ -102,13 +102,13 @@ impl EncodingTable {
             let key_length = key_length as usize;
             key = key.wrapping_add(key_deltas.signed_varint()?);
             value = value.wrapping_add(value_deltas.signed_varint()?);
-            if !(1..=MAX_KEY_LENGTH).contains(&key_length) || !(0..=0x10FFFF).contains(&value) {
+            let character = u32::try_from(value).ok().and_then(char::from_u32);
+            let (true, Some(character)) = ((1..=MAX_KEY_LENGTH).contains(&key_length), character)
+            else {
                 return Err(CorruptDataset);
-            }
+            };
             let key_bytes = (key as u64).to_be_bytes();
-            let mut utf8 = [0; 4];
-            let utf8_len = write_utf8(value as u32, &mut utf8);
-            entries.push(Entry::new(&key_bytes[8 - key_length..], &utf8[..utf8_len]));
+            entries.push(Entry::new(&key_bytes[8 - key_length..], character));
         }
         if entries
             .windows(2)
@@ -204,28 +204,6 @@ impl Dataset {
     }
 }
 
-fn write_utf8(value: u32, target: &mut [u8; 4]) -> usize {
-    if value < 0x80 {
-        target[0] = value as u8;
-        1
-    } else if value < 0x800 {
-        target[0] = 0xC0 | (value >> 6) as u8;
-        target[1] = 0x80 | (value & 0x3F) as u8;
-        2
-    } else if value < 0x10000 {
-        target[0] = 0xE0 | (value >> 12) as u8;
-        target[1] = 0x80 | ((value >> 6) & 0x3F) as u8;
-        target[2] = 0x80 | (value & 0x3F) as u8;
-        3
-    } else {
-        target[0] = 0xF0 | (value >> 18) as u8;
-        target[1] = 0x80 | ((value >> 12) & 0x3F) as u8;
-        target[2] = 0x80 | ((value >> 6) & 0x3F) as u8;
-        target[3] = 0x80 | (value & 0x3F) as u8;
-        4
-    }
-}
-
 struct Reader<'a> {
     data: &'a [u8],
 }
@@ -305,21 +283,17 @@ mod tests {
         dataset.tables[entry.table].charmap().unwrap()
     }
 
-    fn decode(map: &CharMap, input: &[u8]) -> Vec<u8> {
+    fn decode(map: &CharMap, input: &[u8]) -> String {
         let mut output = vec![0; map.decode_capacity(input.len())];
-        let (consumed, written) = map.decode_prefix(input, true, &mut output);
+        let (consumed, decoded) = map.decode_prefix(input, true, &mut output).unwrap();
         assert_eq!(consumed, input.len());
-        output.truncate(written);
-        output
+        decoded.to_owned()
     }
 
     #[test]
     fn decodes_and_encodes_shift_jis() {
         let map = table("shift_jis");
-        assert_eq!(
-            decode(map, b"\x93\xfa\x96\x7b\x8c\xea"),
-            "日本語".as_bytes()
-        );
+        assert_eq!(decode(map, b"\x93\xfa\x96\x7b\x8c\xea"), "日本語");
         let mut encoded = Vec::new();
         map.encode("日本語".as_bytes(), &mut encoded).unwrap();
         assert_eq!(encoded, b"\x93\xfa\x96\x7b\x8c\xea");
@@ -331,7 +305,7 @@ mod tests {
         let mut encoded = Vec::new();
         map.encode("aĀb".as_bytes(), &mut encoded).unwrap();
         assert_eq!(encoded.len(), 6);
-        assert_eq!(decode(map, &encoded), "aĀb".as_bytes());
+        assert_eq!(decode(map, &encoded), "aĀb");
     }
 
     #[test]
