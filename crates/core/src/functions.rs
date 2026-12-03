@@ -7,7 +7,7 @@
 //!
 //! Decoding fails on a byte that is not ASCII and has no mapping, while ASCII without a mapping is passed through as
 //! is, so the decoded VARCHAR is always valid UTF-8. Encoding reads its input as bytes, so that a VARCHAR that is not
-//! valid UTF-8 makes it fail rather than panic.
+//! valid UTF-8 fails to encode rather than panicking.
 
 use duckdb_neo::{
     AsDuckDB, DuckDBType, Result,
@@ -19,7 +19,7 @@ use duckdb_neo::{
     logical_type::LogicalType,
     scalar::{ScalarBindCallbacks, ScalarCallbacks, ScalarFunctionBuilder, ScalarInitCallbacks},
     signature::{FunctionParameter, SignatureBuilder},
-    types::BlobValue,
+    types::{BlobValue, Varchar},
     vector::{RowWriter, Unknown, Vector},
 };
 
@@ -117,7 +117,7 @@ fn register_name(
     ScalarFunctionBuilder::new(
         function_name,
         SignatureBuilder::new()
-            .param(FunctionParameter::new::<String>("string"))
+            .param(FunctionParameter::new::<Varchar>("string"))
             .return_type(types.blob.clone()),
         Encode(encoding),
     )
@@ -275,18 +275,14 @@ impl ScalarCallbacks for Encode {
         let charmap = self.0.charmap()?;
         let mut output = output.cast::<BlobValue>()?;
         output.set_size(vectors.row_count()?)?;
-        let input = vectors.get_vector_at::<String>(0)?.reader()?;
-        let strings = input.as_ptr();
-        let selection = input.selection();
+        let input = vectors.get_vector_at::<Varchar>(0)?;
         let mut writer = output.writer()?;
         let buffer = buffer(init_data)?;
-        for row in 0..input.len() {
-            if input.is_null(row)? {
+        for (row, string) in input.reader()?.iter().enumerate() {
+            let Some(string) = string else {
                 writer.set_null(row)?;
                 continue;
-            }
-            // SAFETY: the row is valid, and the selection maps it to its slot in the reader's storage.
-            let string = unsafe { &*strings.add(selection.index(row)) }.get_data();
+            };
             buffer.clear();
             charmap.encode(string, buffer).map_err(|offset| {
                 Error::invalid_input(format!(
