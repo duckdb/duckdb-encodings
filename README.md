@@ -27,8 +27,14 @@ SELECT name FROM duckdb_encodings() WHERE name LIKE '%1252%';
 ```
 
 ## Building
+The extension is written in Rust on top of [duckdb-neo](https://github.com/okruitho/duckdb-rs/tree/neo-to-2.1/crates/duckdb-neo), the Rust wrapper of DuckDB's C API v2, and follows the layout of the [Rust extension template](https://github.com/duckdb/extension-template-rs):
+
+- `crates/core` (`encodings_core`): the conversion tables, decoding and encoding, and the registration of the functions.
+- `crates/native` (`encodings`): the loadable extension, a `cdylib` with the DuckDB entrypoint.
+- `crates/wasm` (`encodings_wasm`): the same entrypoint as a Wasm `staticlib`.
+
 ### Generating Encoding Maps
-The conversion tables of all encodings are generated from the Unicode data, which is inlined in the `third_party` folder. They are stored in a single dataset, `src/encodings_dataset.cpp`, which holds all tables (similar tables are stored once, and all of them are compressed together with ZSTD) and the names they are registered under; `src/encodings_dataset.manifest` lists its contents in a readable form. The extension unpacks a table the first time one of its encodings is used. Any changes to these files should be made by modifying the `scripts/converter.py` script, rather than editing the files manually.
+The conversion tables of all encodings are generated from the Unicode data, which is inlined in the `third_party` folder. They are stored in a single dataset, `crates/core/src/encodings_dataset.bin`, which holds all tables (similar tables are stored once, and all of them are compressed together with ZSTD) and the names they are registered under; `crates/core/src/encodings_dataset.manifest` lists its contents in a readable form. The extension unpacks a table the first time one of its encodings is used. Any changes to these files should be made by modifying the `scripts/converter.py` script, rather than editing the files manually.
 If it's necessary to regenerate the dataset (e.g., due to a bug fix in the replacement maps), simply run the following, which needs the `zstandard` Python package or the `zstd` command line tool:
 ```bash
 python scripts/converter.py
@@ -36,25 +42,36 @@ python scripts/converter.py
 
 It is also important to notice that the `scripts/converter.py` script also generates the `test/sql/encodings.test` test file and the CSV files it reads in `data`.
 
+### DuckDB version
+The extension needs DuckDB main: `read_csv`, `encode` and `decode` find encodings as scalar functions in the `system.encodings` schema, which is not in a DuckDB release yet. It uses DuckDB's unstable C API, so a build only loads into the DuckDB it was built for, `TARGET_DUCKDB_VERSION` in the `Makefile` (a development build of DuckDB identifies itself by its source id).
+
+The Rust bindings are generated with bindgen (which needs libclang) from the headers of a DuckDB checkout at that commit. `make` uses a `duckdb` checkout inside this repository (where the CI tools put it) if there is one, and `../duckdb` next to it otherwise; set `DUCKDB_SOURCE_DIR` to use another one. Plain `cargo` commands use `../duckdb` (see `.cargo/config.toml`), unless `DUCKDB_INCLUDE_DIR` and `DUCKDB_LIB_DIR` are set. The SQL tests run against its build, in `$(DUCKDB_SOURCE_DIR)/build/reldebug` by default (`DUCKDB_BUILD_DIR`), which needs the `duckdb` shell and the test extension (`make reldebug` in DuckDB builds both).
+
 ### Build steps
-Now to build the extension, run:
+First set up the Python environment the build scripts use:
 ```sh
-make
+make configure
 ```
-The main binaries that will be built are:
+Then build the extension:
 ```sh
-./build/release/duckdb
-./build/release/test/unittest
-./build/release/extension/encodings/encodings.duckdb_extension
+make debug
 ```
-- `duckdb` is the binary for the duckdb shell with the extension code automatically loaded.
-- `unittest` is the test runner of duckdb. Again, the extension is already linked into the binary.
-- `encodings.duckdb_extension` is the loadable binary as it would be distributed.
+This builds the crates with cargo and appends the extension metadata. The loadable extension is written to `build/debug/encodings.duckdb_extension`; `make release` builds an optimized one in `build/release`. To load it:
+```sh
+duckdb -unsigned -cmd "LOAD '$PWD/build/debug/encodings.duckdb_extension';"
+```
+
+To build for Wasm, run `make wasm_eh`, which needs Emscripten.
 
 ## Running the tests
-Different tests can be created for DuckDB extensions. The primary way of testing DuckDB extensions should be the SQL tests in `./test/sql`. These SQL tests can be run using:
+The primary tests of the extension are the SQL tests in `./test/sql`, written as [SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html), and there are Rust unit tests for the tables and the codec. To run all of them against the debug or the release build:
 ```sh
-make test
+make test_debug
+make test_release
+```
+No Python wheel of DuckDB has the encodings schema yet, so the SQL tests run with DuckDB's own test runner (`scripts/run_sql_tests.py`) instead of the template's Python runner. Arguments to select tests can be passed to it directly, e.g.:
+```sh
+python3 scripts/run_sql_tests.py --extension build/debug/encodings.duckdb_extension --duckdb-source ../duckdb --duckdb-build ../duckdb/build/reldebug test/sql/shift_jis.test
 ```
 
 ### Installing the deployed binaries
