@@ -68,6 +68,31 @@ impl EncodingTable {
             .map_err(|error| *error)
     }
 
+    fn read(reader: &mut Reader<'_>, content_size: usize) -> Result<Self> {
+        let offset = reader.u32()? as usize;
+        let size = reader.u32()? as usize;
+        let map_size = reader.u32()? as usize;
+        let sizes = reader.u32()?;
+        let table = EncodingTable {
+            map_size,
+            lookup_bytes: (sizes & 0xff) as usize,
+            max_output_bytes: ((sizes >> 8) & 0xff) as usize,
+            offset,
+            size,
+            frame: &[],
+            content_size,
+            charmap: OnceLock::new(),
+        };
+        if offset + size > content_size
+            || size < 4
+            || table.lookup_bytes == 0
+            || table.max_output_bytes == 0
+        {
+            return Err(CorruptDataset);
+        }
+        Ok(table)
+    }
+
     fn unpack(&self) -> Result<CharMap> {
         let content =
             zstd::bulk::decompress(self.frame, self.content_size).map_err(|_| CorruptDataset)?;
@@ -77,34 +102,7 @@ impl EncodingTable {
         let table = content
             .get(self.offset..self.offset + self.size)
             .ok_or(CorruptDataset)?;
-        let mut reader = Reader::new(table);
-        let key_deltas_size = reader.u32()? as usize;
-        let key_lengths = reader.bytes(self.map_size)?;
-        let mut key_deltas = Reader::new(reader.bytes(key_deltas_size)?);
-        let mut value_deltas = reader;
-
-        let mut entries = Vec::with_capacity(self.map_size);
-        let mut key = 0i64;
-        let mut value = 0i64;
-        for &key_length in key_lengths {
-            let key_length = key_length as usize;
-            key = key.wrapping_add(key_deltas.signed_varint()?);
-            value = value.wrapping_add(value_deltas.signed_varint()?);
-            let character = u32::try_from(value).ok().and_then(char::from_u32);
-            let (true, Some(character)) = ((1..=MAX_KEY_LENGTH).contains(&key_length), character)
-            else {
-                return Err(CorruptDataset);
-            };
-            let key_bytes = (key as u64).to_be_bytes();
-            entries.push(Entry::new(&key_bytes[8 - key_length..], character));
-        }
-        if entries
-            .windows(2)
-            .any(|pair| pair[0].key() >= pair[1].key())
-        {
-            return Err(CorruptDataset);
-        }
-        let charmap = CharMap::new(entries);
+        let charmap = CharMap::new(read_entries(table, self.map_size)?);
         if charmap.lookup_bytes != self.lookup_bytes
             || charmap.max_output_bytes != self.max_output_bytes
         {
@@ -112,6 +110,54 @@ impl EncodingTable {
         }
         Ok(charmap)
     }
+}
+
+impl EncodingName {
+    fn read(reader: &mut Reader<'_>, table_count: usize) -> Result<Self> {
+        let table = reader.u32()? as usize;
+        let length = reader.u16()? as usize;
+        if table >= table_count {
+            return Err(CorruptDataset);
+        }
+        let name = std::str::from_utf8(reader.bytes(length)?).map_err(|_| CorruptDataset)?;
+        Ok(EncodingName {
+            name: name.to_owned(),
+            table,
+        })
+    }
+}
+
+fn read_entries(table: &[u8], map_size: usize) -> Result<Vec<Entry>> {
+    let mut reader = Reader::new(table);
+    let key_deltas_size = reader.u32()? as usize;
+    let key_lengths = reader.bytes(map_size)?;
+    let mut key_deltas = Reader::new(reader.bytes(key_deltas_size)?);
+    let mut value_deltas = reader;
+
+    let mut entries = Vec::with_capacity(map_size);
+    let mut key = 0i64;
+    let mut value = 0i64;
+    for &key_length in key_lengths {
+        key = key.wrapping_add(key_deltas.signed_varint()?);
+        value = value.wrapping_add(value_deltas.signed_varint()?);
+        entries.push(entry(key_length as usize, key, value)?);
+    }
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].key() >= pair[1].key())
+    {
+        return Err(CorruptDataset);
+    }
+    Ok(entries)
+}
+
+fn entry(key_length: usize, key: i64, value: i64) -> Result<Entry> {
+    let character = u32::try_from(value).ok().and_then(char::from_u32);
+    let (true, Some(character)) = ((1..=MAX_KEY_LENGTH).contains(&key_length), character) else {
+        return Err(CorruptDataset);
+    };
+    let key_bytes = (key as u64).to_be_bytes();
+    Ok(Entry::new(&key_bytes[8 - key_length..], character))
 }
 
 /// The tables and names of the dataset, shared by all databases the extension is loaded into.
@@ -139,48 +185,13 @@ impl Dataset {
         let table_count = reader.u32()? as usize;
         let name_count = reader.u32()? as usize;
         let content_size = reader.u32()? as usize;
-
-        let mut tables = Vec::with_capacity(table_count);
-        for _ in 0..table_count {
-            let offset = reader.u32()? as usize;
-            let size = reader.u32()? as usize;
-            let map_size = reader.u32()? as usize;
-            let sizes = reader.u32()?;
-            let table = EncodingTable {
-                map_size,
-                lookup_bytes: (sizes & 0xff) as usize,
-                max_output_bytes: ((sizes >> 8) & 0xff) as usize,
-                offset,
-                size,
-                // The frame follows the names
-                frame: &[],
-                content_size,
-                charmap: OnceLock::new(),
-            };
-            if offset + size > content_size
-                || size < 4
-                || table.lookup_bytes == 0
-                || table.max_output_bytes == 0
-            {
-                return Err(CorruptDataset);
-            }
-            tables.push(table);
-        }
-
-        let mut names = Vec::new();
-        for _ in 0..name_count {
-            let table = reader.u32()? as usize;
-            let length = reader.u16()? as usize;
-            if table >= table_count {
-                return Err(CorruptDataset);
-            }
-            let name = std::str::from_utf8(reader.bytes(length)?).map_err(|_| CorruptDataset)?;
-            names.push(EncodingName {
-                name: name.to_owned(),
-                table,
-            });
-        }
-
+        let mut tables = (0..table_count)
+            .map(|_| EncodingTable::read(&mut reader, content_size))
+            .collect::<Result<Vec<_>>>()?;
+        let names = (0..name_count)
+            .map(|_| EncodingName::read(&mut reader, table_count))
+            .collect::<Result<Vec<_>>>()?;
+        // The frame follows the names
         let frame = reader.rest();
         for table in &mut tables {
             table.frame = frame;
