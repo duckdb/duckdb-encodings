@@ -16,7 +16,6 @@ use duckdb_neo::{
     data_chunk::VectorCollection,
     error::Error,
     extension::Extension,
-    logical_type::LogicalType,
     scalar::{ScalarBindCallbacks, ScalarCallbacks, ScalarFunctionBuilder, ScalarInitCallbacks},
     signature::{FunctionParameter, SignatureBuilder},
     types::{BlobValue, Varchar},
@@ -81,46 +80,24 @@ struct StreamResult {
     consumed: i64,
 }
 
-/// The types of the signatures, created once for all functions.
-struct Types {
-    varchar: LogicalType,
-    blob: LogicalType,
-    stream_result: LogicalType,
-}
-
 /// Registers the functions of every name in the dataset.
 pub fn register(extension: &Extension, dataset: &'static Dataset) -> Result<()> {
-    let types = Types {
-        varchar: String::logical_type(extension)?,
-        blob: BlobValue::logical_type(extension)?,
-        stream_result: StreamResult::logical_type(extension)?,
-    };
     for name in &dataset.names {
         let encoding = Encoding {
             table: &dataset.tables[name.table],
             name: &name.name,
         };
-        register_name(extension, &types, &function_name(&name.name), encoding)?;
+        register_name(extension, &name.name.to_lowercase(), encoding)?;
     }
     Ok(())
 }
 
-/// The functions of an encoding are named after it, in lowercase.
-pub fn function_name(encoding_name: &str) -> String {
-    encoding_name.to_ascii_lowercase()
-}
-
-fn register_name(
-    extension: &Extension,
-    types: &Types,
-    function_name: &str,
-    encoding: Encoding,
-) -> Result<()> {
+fn register_name(extension: &Extension, function_name: &str, encoding: Encoding) -> Result<()> {
     ScalarFunctionBuilder::new(
         function_name,
         SignatureBuilder::new()
             .param(FunctionParameter::new::<BlobValue>("data"))
-            .return_type(types.varchar.clone()),
+            .return_type(Varchar::logical_type(extension)?),
         DecodeAll(encoding),
     )
     .set_schema(SCHEMA)
@@ -133,7 +110,7 @@ fn register_name(
         SignatureBuilder::new()
             .param(FunctionParameter::new::<BlobValue>("data"))
             .param(FunctionParameter::new::<bool>("is_last"))
-            .return_type(types.stream_result.clone()),
+            .return_type(StreamResult::logical_type(extension)?),
         DecodeStream(encoding),
     )
     .set_schema(SCHEMA)
@@ -145,7 +122,7 @@ fn register_name(
         function_name,
         SignatureBuilder::new()
             .param(FunctionParameter::new::<Varchar>("string"))
-            .return_type(types.blob.clone()),
+            .return_type(BlobValue::logical_type(extension)?),
         Encode(encoding),
     )
     .set_schema(SCHEMA)
