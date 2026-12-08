@@ -13,6 +13,10 @@ pub const MAX_VALUE_LENGTH: usize = 4;
 
 const LOW_BITS: u64 = 0x0101_0101_0101_0101;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+/// Marks a two byte prefix in `pairs` that starts a longer sequence of the table.
+const STARTS_LONGER: u32 = 1 << 31;
+const PAGE_BITS: u32 = 8;
+const PAGE_COUNT: usize = (char::MAX as usize >> PAGE_BITS) + 1;
 
 /// A byte sequence of an encoding and the character it decodes to, stored as UTF-8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,13 +59,12 @@ pub struct UnmappedByte {
     pub byte: u8,
 }
 
-/// The inverse of a table: the entries sorted by their UTF-8 value, with a range per first byte. Of several byte
-/// sequences that decode to the same value, the smallest is used.
+/// The inverse of a table: per code point, 1 + the index of the entry it encodes to, or 0 if there is none, in pages
+/// of 256 code points that are only stored if they hold an entry. Of several byte sequences that decode to the same
+/// character, the smallest is used.
 struct EncodeIndex {
-    order: Vec<u32>,
-    begin: [u32; 256],
-    end: [u32; 256],
-    max_value_len: usize,
+    page_of: Vec<u16>,
+    pages: Vec<u32>,
 }
 
 /// A conversion table: its entries, sorted by key, and what decoding and encoding look them up with.
@@ -85,7 +88,8 @@ pub struct CharMap {
     copy_ascii_words: bool,
     /// Per lead byte that starts multi-byte sequences, the offset of its 256 slots in `pairs`
     pair_offset: [u32; 256],
-    /// Per lead byte and second byte: 1 + the index of the two byte entry, or 0 if there is none
+    /// Per lead byte and second byte: 1 + the index of the two byte entry, or 0 if there is none, combined with
+    /// `STARTS_LONGER` if a longer sequence starts with the two bytes
     pairs: Vec<u32>,
     encode_index: OnceLock<EncodeIndex>,
 }
@@ -173,8 +177,10 @@ impl CharMap {
             for index in multi_begin[first]..multi_end[first] {
                 let entry = &entries[index as usize];
                 let slot = &mut pairs[offset + entry.key[1] as usize];
-                if entry.key_len == 2 && *slot == 0 {
-                    *slot = index + 1;
+                if entry.key_len > 2 {
+                    *slot |= STARTS_LONGER;
+                } else if *slot & !STARTS_LONGER == 0 {
+                    *slot |= index + 1;
                 }
             }
         }
@@ -293,17 +299,20 @@ impl CharMap {
         if begin == end {
             return None;
         }
-        let candidates = &self.entries[begin..end];
-        for len in (3..=self.lookup_bytes.min(input.len())).rev() {
-            let key = &input[..len];
-            if let Ok(index) = candidates.binary_search_by(|entry| entry.key().cmp(key)) {
-                return Some((&candidates[index], len));
-            }
-        }
         if input.len() < 2 {
             return None;
         }
-        match self.pairs[self.pair_offset[first] as usize + input[1] as usize] {
+        let pair = self.pairs[self.pair_offset[first] as usize + input[1] as usize];
+        if pair & STARTS_LONGER != 0 {
+            let candidates = &self.entries[begin..end];
+            for len in (3..=self.lookup_bytes.min(input.len())).rev() {
+                let key = &input[..len];
+                if let Ok(index) = candidates.binary_search_by(|entry| entry.key().cmp(key)) {
+                    return Some((&candidates[index], len));
+                }
+            }
+        }
+        match pair & !STARTS_LONGER {
             0 => None,
             index => Some((&self.entries[index as usize - 1], 2)),
         }
@@ -329,63 +338,69 @@ impl CharMap {
     }
 
     /// Appends the encoding of the UTF-8 `input` to `output`. Returns the offset of the first character the
-    /// encoding cannot represent as the error.
+    /// encoding cannot represent, or of invalid UTF-8, as the error.
     pub fn encode(&self, input: &[u8], output: &mut Vec<u8>) -> Result<(), usize> {
         let index = self.encode_index();
         let mut pos = 0;
         while pos < input.len() {
-            let first = input[pos] as usize;
-            let bucket = &index.order[index.begin[first] as usize..index.end[first] as usize];
-            let max_len = index.max_value_len.min(input.len() - pos);
-            // Prefer the longest matching UTF-8 sequence
-            let entry = (1..=max_len).rev().find_map(|len| {
-                let key = &input[pos..pos + len];
-                let found =
-                    bucket.partition_point(|&entry| self.entries[entry as usize].value() < key);
-                let entry = &self.entries[*bucket.get(found)? as usize];
-                (entry.value() == key).then_some(entry)
-            });
-            let Some(entry) = entry else {
+            let Some((character, len)) = next_char(&input[pos..]) else {
                 return Err(pos);
             };
-            output.extend_from_slice(entry.key());
-            pos += entry.value().len();
+            let code_point = character as u32;
+            let page = index.page_of[(code_point >> PAGE_BITS) as usize] as usize;
+            let slot = index.pages[(page << PAGE_BITS) + (code_point & 0xff) as usize];
+            if slot == 0 {
+                return Err(pos);
+            }
+            output.extend_from_slice(self.entries[slot as usize - 1].key());
+            pos += len;
         }
         Ok(())
     }
 
     fn encode_index(&self) -> &EncodeIndex {
         self.encode_index.get_or_init(|| {
-            let mut order: Vec<u32> = (0..self.entries.len() as u32).collect();
-            // A stable sort, so equal values keep the order of their keys
-            order.sort_by(|&a, &b| {
-                self.entries[a as usize]
-                    .value()
-                    .cmp(self.entries[b as usize].value())
-            });
-            let mut begin = [0u32; 256];
-            let mut end = [0u32; 256];
-            for (position, &entry) in order.iter().enumerate() {
-                let first = self.entries[entry as usize].value[0] as usize;
-                if end[first] == begin[first] {
-                    begin[first] = position as u32;
+            // Page 0 is the empty page every unused page refers to
+            let mut page_of = vec![0u16; PAGE_COUNT];
+            let mut pages = vec![0u32; 1 << PAGE_BITS];
+            // The entries are sorted by key, so the first entry of a character has its smallest key
+            for (entry_index, entry) in self.entries.iter().enumerate() {
+                let (character, _) = next_char(entry.value()).expect("entries hold a character");
+                let code_point = character as u32;
+                let page_slot = &mut page_of[(code_point >> PAGE_BITS) as usize];
+                if *page_slot == 0 {
+                    *page_slot = (pages.len() >> PAGE_BITS) as u16;
+                    pages.resize(pages.len() + (1 << PAGE_BITS), 0);
                 }
-                end[first] = position as u32 + 1;
+                let slot =
+                    &mut pages[((*page_slot as usize) << PAGE_BITS) + (code_point & 0xff) as usize];
+                if *slot == 0 {
+                    *slot = entry_index as u32 + 1;
+                }
             }
-            let max_value_len = self
-                .entries
-                .iter()
-                .map(|entry| entry.value().len())
-                .max()
-                .unwrap_or(1);
-            EncodeIndex {
-                order,
-                begin,
-                end,
-                max_value_len,
-            }
+            pages.shrink_to_fit();
+            EncodeIndex { page_of, pages }
         })
     }
+}
+
+/// The character `input` starts with and its length in bytes, or `None` if it does not start with valid UTF-8.
+fn next_char(input: &[u8]) -> Option<(char, usize)> {
+    let first = *input.first()?;
+    if first < 0x80 {
+        return Some((first as char, 1));
+    }
+    let len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let character = std::str::from_utf8(input.get(..len)?)
+        .ok()?
+        .chars()
+        .next()?;
+    Some((character, len))
 }
 
 #[cfg(test)]
@@ -496,5 +511,32 @@ mod tests {
         assert_eq!(map.encode("A日A".as_bytes(), &mut output), Ok(()));
         assert_eq!(output, b"\x41\x93\xfa\x41");
         assert_eq!(map.encode("A😀".as_bytes(), &mut Vec::new()), Err(1));
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_when_encoding() {
+        let map = charmap(&[(b"\x41", 'A'), (b"\x93\xfa", '日')]);
+        for (input, offset) in [
+            (&b"A\xff"[..], 1),
+            (b"A\xe6\x97", 1),
+            (b"\xe6\x97\xa5A\xc0\x80", 4),
+        ] {
+            assert_eq!(map.encode(input, &mut Vec::new()), Err(offset));
+        }
+    }
+
+    #[test]
+    fn decodes_two_bytes_next_to_longer_sequences() {
+        // 0x81 0x30 starts a four byte sequence, 0x81 0x40 is a character of its own
+        let map = charmap(&[
+            (b"\x81\x40", 'x'),
+            (b"\x81\x30\x81\x30", 'Ā'),
+            (b"\x81\x30\x81\x31", 'ā'),
+        ]);
+        assert_eq!(
+            decode(&map, b"\x81\x40\x81\x30\x81\x31\x81\x40", true),
+            Ok((8, "xāx".into()))
+        );
+        assert_eq!(decode(&map, b"\x81\x30\x81\x32", true), unmapped(0, 0x81));
     }
 }
