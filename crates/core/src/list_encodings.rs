@@ -19,7 +19,6 @@ use duckdb_neo::{
 };
 
 use crate::dataset::Dataset;
-use crate::scalar_functions::function_name;
 
 /// A row of `duckdb_encodings()`.
 #[derive(Debug)]
@@ -50,7 +49,7 @@ impl EncodingsScan {
             .map(|name| {
                 let table = &dataset.tables[name.table];
                 EncodingRow {
-                    name: function_name(&name.name),
+                    name: name.name.to_lowercase(),
                     max_input_bytes: table.lookup_bytes() as i64,
                     max_output_bytes: table.max_output_bytes() as i64,
                     map_size: table.map_size() as i64,
