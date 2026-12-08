@@ -1,0 +1,50 @@
+# name: test/sql/unmapped_bytes.test
+# description: A byte that is not ASCII and has no mapping fails to decode, so decoded text is always valid UTF-8
+# group: [sql]
+
+require encodings
+
+# INIS_8 maps 0x3A to α but nothing to 0x80
+statement error
+SELECT system.encodings.inis_8('\x3A\x80'::BLOB)
+----
+Could not decode the byte 0x80 at byte 1 in INIS_8
+
+statement error
+SELECT decode('\x3A\x80'::BLOB, 'INIS_8')
+----
+Could not decode the byte 0x80
+
+statement error
+SELECT system.encodings.inis_8('\x80'::BLOB, true)
+----
+Could not decode the byte 0x80 at byte 0 in INIS_8
+
+# ASCII without a mapping is passed through
+query I
+SELECT system.encodings.inis_8('\x3A\x41'::BLOB)
+----
+αA
+
+# A shift_jis lead byte without a valid second byte has no mapping of its own
+statement error
+SELECT decode('a\x93\x30'::BLOB, 'shift_jis')
+----
+Could not decode the byte 0x93 at byte 1 in shift_jis
+
+# Unless it is the last input, a trailing lead byte is left for the next one
+query I
+SELECT system.encodings.shift_jis('a\x93'::BLOB, false)
+----
+{'decoded': a, 'consumed': 1}
+
+statement error
+SELECT system.encodings.shift_jis('a\x93'::BLOB, true)
+----
+Could not decode the byte 0x93 at byte 1 in shift_jis
+
+# The CSV reader reports the error too
+statement error
+FROM read_csv('data/boundaries/inis_8_unmapped.csv', encoding='INIS_8', header=false, delim='', quote='', escape='', columns={'v': 'VARCHAR'})
+----
+Could not decode the byte 0x80

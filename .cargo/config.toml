@@ -1,0 +1,9 @@
+# The DuckDB checkout the bindings are generated from (see the README). Override with the environment variables.
+# libduckdb-sys only reads DUCKDB_INCLUDE_DIR for a loadable extension if DUCKDB_LIB_DIR is set too; nothing is linked.
+[env]
+DUCKDB_INCLUDE_DIR = { value = "../duckdb/src/include", relative = true }
+DUCKDB_LIB_DIR = { value = "../duckdb/src/include", relative = true }
+
+# statically linking the C runtime on windows seems sensible?
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]

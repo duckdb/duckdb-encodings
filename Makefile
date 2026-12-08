@@ -1,12 +1,68 @@
+.PHONY: clean clean_all test_local_debug test_local_release
+
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
-# Configuration of extension
-EXT_NAME=encodings
-EXT_CONFIG=${PROJ_DIR}extension_config.cmake
+EXTENSION_NAME=encodings
 
-# Include the Makefile from extension-ci-tools
-include extension-ci-tools/makefiles/duckdb_extension.Makefile
+# Mark the extension as C_STRUCT_UNSTABLE: DuckDB 2.x requires the _init_c_api_v2 entrypoint.
+# Binaries load only in the exact TARGET_DUCKDB_VERSION, which a DuckDB development build reports as its source id.
+USE_UNSTABLE_C_API=1
+CAPI_VERSION=2
 
-# Override WASM targets: THIS IS AN HACK, needs fixing in DuckDB to allow passing optimization level and other options, but still allows this to be build as out of tree extension
-wasm_pre_build_step:
-	cd duckdb && git apply --3way ../cmakelists.patch && cd ..
+# The extension needs DuckDB main: the encodings schema the CSV reader, encode and decode look encodings up in is not
+# in a release yet. The bindings are generated from the headers of the DuckDB checkout in DUCKDB_SOURCE_DIR, which
+# must be at this commit, and the SQL tests run against its build in DUCKDB_BUILD_DIR.
+TARGET_DUCKDB_VERSION=17c33f61e2
+# A checkout inside the project, as the CI tools make, takes precedence over one next to it
+ifneq ($(wildcard $(PROJ_DIR)duckdb/src/include/duckdb_v2.h),)
+	DUCKDB_SOURCE_DIR?=$(PROJ_DIR)duckdb
+else
+	DUCKDB_SOURCE_DIR?=$(abspath $(PROJ_DIR)../duckdb)
+endif
+DUCKDB_BUILD_DIR?=$(DUCKDB_SOURCE_DIR)/build/reldebug
+export DUCKDB_INCLUDE_DIR=$(DUCKDB_SOURCE_DIR)/src/include
+export DUCKDB_LIB_DIR=$(DUCKDB_SOURCE_DIR)/src/include
+
+# No Python wheel has the encodings schema yet, so the wheel only serves the configure helpers, and the SQL tests use
+# DuckDB's own test runner instead of the Python one.
+DUCKDB_TEST_VERSION=main
+
+all: configure debug
+
+# Include makefiles from DuckDB
+include extension-ci-tools/makefiles/c_api_extensions/base.Makefile
+include extension-ci-tools/makefiles/c_api_extensions/rust.Makefile
+
+# Build workspace libraries rather than the CI tools' Wasm example target.
+IS_EXAMPLE=
+ifneq ($(DUCKDB_WASM_PLATFORM),)
+	TARGET_INFO=--target $(TARGET) --package encodings_wasm
+else
+	TARGET_INFO+=--package encodings
+endif
+
+configure: venv platform extension_version
+
+debug: build_extension_library_debug build_extension_with_metadata_debug
+release: build_extension_library_release build_extension_with_metadata_release
+
+LOCAL_TEST_RUNNER=$(PYTHON_BIN) scripts/run_sql_tests.py --duckdb-source $(DUCKDB_SOURCE_DIR) --duckdb-build $(DUCKDB_BUILD_DIR)
+
+test: test_debug
+test_debug: test_local_debug
+test_release: test_local_release
+
+ifeq ($(SKIP_TESTS),1)
+test_local_debug test_local_release: tests_skipped
+else
+test_local_debug:
+	cargo test --workspace
+	$(LOCAL_TEST_RUNNER) --extension build/debug/$(EXTENSION_FILENAME)
+
+test_local_release:
+	cargo test --workspace --release
+	$(LOCAL_TEST_RUNNER) --extension build/release/$(EXTENSION_FILENAME)
+endif
+
+clean: clean_build clean_rust
+clean_all: clean_configure clean

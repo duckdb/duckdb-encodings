@@ -1,23 +1,16 @@
-# Extension updating 
-When cloning this template, the target version of DuckDB should be the latest stable release of DuckDB. However, there 
-will inevitably come a time when a new DuckDB is released and the extension repository needs updating. This process goes
-as follows:
+# Extension updating
+The extension is pinned to one DuckDB build, since it uses DuckDB's unstable C API, and to one revision of duckdb-neo.
+To move to a newer DuckDB:
 
-- Bump submodules
-  - `./duckdb` should be set to latest tagged release
-  - `./extension-ci-tools` should be set to updated branch corresponding to latest DuckDB release. So if you're building for DuckDB `v1.1.0` there will be a branch in `extension-ci-tools` named `v1.1.0` to which you should check out. 
-- Bump versions in `./github/workflows`
-  - `duckdb_version` input in `duckdb-stable-build` job in `MainDistributionPipeline.yml` should be set to latest tagged release
-  - `duckdb_version` input in `duckdb-stable-deploy` job in `MainDistributionPipeline.yml` should be set to latest tagged release
-  - the reusable workflow `duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml` for the `duckdb-stable-build` job should be set to latest tagged release
+- Pick the DuckDB commit, and check out DuckDB at that commit where the build finds it (see the README).
+- Set `TARGET_DUCKDB_VERSION` in the `Makefile` to its short source id (what `SELECT source_id FROM pragma_version()`
+  reports), or to the release tag once the extension targets a DuckDB release.
+- Set the same commit in `duckdb_version` in `.github/workflows/MainDistributionPipeline.yml` and in the DuckDB
+  checkout of `.github/workflows/CI.yml`.
+- Update the `duckdb-neo` revision in `Cargo.toml` to one that supports that DuckDB, and run `cargo update -p duckdb-neo`.
+- `extension-ci-tools` should be set to the branch corresponding to the DuckDB release line, and `ci_tools_version` and
+  the workflow ref in `MainDistributionPipeline.yml` to the same branch.
 
 # API changes
-DuckDB extensions built with this extension template are built against the internal C++ API of DuckDB. This API is not guaranteed to be stable.
-What this means for extension development is that when updating your extensions DuckDB target version using the above steps, you may run into the fact that your extension no longer builds properly.
-
-Currently, DuckDB does not (yet) provide a specific change log for these API changes, but it is generally not too hard to figure out what has changed.
-
-For figuring out how and why the C++ API changed, we recommend using the following resources:
-- DuckDB's [Release Notes](https://github.com/duckdb/duckdb/releases)
-- DuckDB's history of [Core extension patches](https://github.com/duckdb/duckdb/commits/main/.github/patches/extensions)
-- The git history of the relevant C++ Header file of the API that has changed
+The extension only uses DuckDB's C API v2, through duckdb-neo. That API is not stable yet: when DuckDB changes it,
+duckdb-neo follows, and the extension may need changes to build against the new duckdb-neo.

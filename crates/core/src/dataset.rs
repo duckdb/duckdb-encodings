@@ -1,0 +1,334 @@
+//! The dataset with the conversion tables of all encodings and the names they are registered under.
+//!
+//! `scripts/converter.py` generates it. All tables are compressed together in one ZSTD frame, since the tables of
+//! different vendors for the same encoding are similar; a table is unpacked the first time it is used, and the
+//! decompressed frame is dropped again. Layout (little endian):
+//!
+//! ```text
+//! "DKENC001", u32 table_count, u32 name_count, u32 decompressed size of the frame
+//! table_count x { u32 offset, u32 size, u32 map_size, u8 lookup_bytes, u8 max_output_bytes, u16 0 }
+//! name_count x { u32 table, u16 name_length, name }
+//! the ZSTD frame with the serialized tables, back to back
+//! ```
+//!
+//! A serialized table stores its entries sorted by key, in columns: a u32 with the size of the key deltas, one byte
+//! per entry with the length of its key, per entry the zigzag varint delta of its key (read as a big endian number)
+//! to the previous key, and per entry the zigzag varint delta of its Unicode scalar value to the previous one.
+
+use std::sync::OnceLock;
+
+use crate::charmap::{CharMap, Entry, MAX_KEY_LENGTH};
+
+const DATASET: &[u8] = include_bytes!("../data/encodings_dataset.bin");
+const MAGIC: &[u8] = b"DKENC001";
+
+/// The dataset is not in the expected format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CorruptDataset;
+
+impl std::fmt::Display for CorruptDataset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Corrupt encodings dataset")
+    }
+}
+
+impl std::error::Error for CorruptDataset {}
+
+type Result<T> = std::result::Result<T, CorruptDataset>;
+
+/// A name an encoding is registered under, and the table it decodes with.
+#[derive(Debug)]
+pub struct EncodingName {
+    pub name: String,
+    pub table: usize,
+}
+
+/// A conversion table of the dataset, shared by every name it is registered under.
+#[derive(Debug)]
+pub struct EncodingTable {
+    /// The number of byte sequences in the table.
+    pub map_size: usize,
+    /// The maximum number of input bytes that make up one character.
+    pub lookup_bytes: usize,
+    /// The maximum number of UTF-8 bytes one byte sequence decodes to.
+    pub max_output_bytes: usize,
+    offset: usize,
+    size: usize,
+    frame: &'static [u8],
+    content_size: usize,
+    charmap: OnceLock<Result<Box<CharMap>>>,
+}
+
+impl EncodingTable {
+    /// The table, unpacked the first time it is needed.
+    pub fn charmap(&self) -> Result<&CharMap> {
+        self.charmap
+            .get_or_init(|| self.unpack().map(Box::new))
+            .as_deref()
+            .map_err(|error| *error)
+    }
+
+    fn read(reader: &mut Reader<'_>, content_size: usize) -> Result<Self> {
+        let offset = reader.u32()? as usize;
+        let size = reader.u32()? as usize;
+        let map_size = reader.u32()? as usize;
+        let sizes = reader.u32()?;
+
+        let table = EncodingTable {
+            map_size,
+            lookup_bytes: (sizes & 0xff) as usize,
+            max_output_bytes: ((sizes >> 8) & 0xff) as usize,
+            offset,
+            size,
+            frame: &[],
+            content_size,
+            charmap: OnceLock::new(),
+        };
+
+        if offset + size > content_size
+            || size < 4
+            || table.lookup_bytes == 0
+            || table.max_output_bytes == 0
+        {
+            return Err(CorruptDataset);
+        }
+        Ok(table)
+    }
+
+    fn unpack(&self) -> Result<CharMap> {
+        let content =
+            zstd::bulk::decompress(self.frame, self.content_size).map_err(|_| CorruptDataset)?;
+        if content.len() != self.content_size {
+            return Err(CorruptDataset);
+        }
+
+        let table = content
+            .get(self.offset..self.offset + self.size)
+            .ok_or(CorruptDataset)?;
+
+        let charmap = CharMap::new(read_entries(table, self.map_size)?);
+        if charmap.lookup_bytes != self.lookup_bytes
+            || charmap.max_output_bytes != self.max_output_bytes
+        {
+            return Err(CorruptDataset);
+        }
+        Ok(charmap)
+    }
+}
+
+impl EncodingName {
+    fn read(reader: &mut Reader<'_>, table_count: usize) -> Result<Self> {
+        let table = reader.u32()? as usize;
+        let length = reader.u16()? as usize;
+        if table >= table_count {
+            return Err(CorruptDataset);
+        }
+        let name = std::str::from_utf8(reader.bytes(length)?).map_err(|_| CorruptDataset)?;
+        Ok(EncodingName {
+            name: name.to_owned(),
+            table,
+        })
+    }
+}
+
+fn read_entries(table: &[u8], map_size: usize) -> Result<Vec<Entry>> {
+    let mut reader = Reader::new(table);
+
+    let key_deltas_size = reader.u32()? as usize;
+    let key_lengths = reader.bytes(map_size)?;
+    let mut key_deltas = Reader::new(reader.bytes(key_deltas_size)?);
+    let mut value_deltas = reader;
+
+    let mut entries = Vec::with_capacity(map_size);
+
+    let mut key = 0i64;
+    let mut value = 0i64;
+
+    for &key_length in key_lengths {
+        key = key.wrapping_add(key_deltas.signed_varint()?);
+        value = value.wrapping_add(value_deltas.signed_varint()?);
+        entries.push(entry(key_length as usize, key, value)?);
+    }
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].key() >= pair[1].key())
+    {
+        return Err(CorruptDataset);
+    }
+    Ok(entries)
+}
+
+fn entry(key_length: usize, key: i64, value: i64) -> Result<Entry> {
+    let character = u32::try_from(value).ok().and_then(char::from_u32);
+    let (true, Some(character)) = ((1..=MAX_KEY_LENGTH).contains(&key_length), character) else {
+        return Err(CorruptDataset);
+    };
+    let key_bytes = (key as u64).to_be_bytes();
+    Ok(Entry::new(&key_bytes[8 - key_length..], character))
+}
+
+/// The tables and names of the dataset, shared by all databases the extension is loaded into.
+#[derive(Debug)]
+pub struct Dataset {
+    pub names: Vec<EncodingName>,
+    pub tables: Vec<EncodingTable>,
+}
+
+impl Dataset {
+    /// The dataset embedded in the extension.
+    pub fn get() -> Result<&'static Dataset> {
+        static DATASET_CELL: OnceLock<Result<Dataset>> = OnceLock::new();
+        DATASET_CELL
+            .get_or_init(|| Dataset::parse(DATASET))
+            .as_ref()
+            .map_err(|error| *error)
+    }
+
+    fn parse(dataset: &'static [u8]) -> Result<Dataset> {
+        let mut reader = Reader::new(dataset);
+        if reader.bytes(MAGIC.len())? != MAGIC {
+            return Err(CorruptDataset);
+        }
+
+        let table_count = reader.u32()? as usize;
+        let name_count = reader.u32()? as usize;
+        let content_size = reader.u32()? as usize;
+
+        let mut tables = (0..table_count)
+            .map(|_| EncodingTable::read(&mut reader, content_size))
+            .collect::<Result<Vec<_>>>()?;
+        let names = (0..name_count)
+            .map(|_| EncodingName::read(&mut reader, table_count))
+            .collect::<Result<Vec<_>>>()?;
+
+        // The frame follows the names
+        let frame = reader.rest();
+        for table in &mut tables {
+            table.frame = frame;
+        }
+        Ok(Dataset { names, tables })
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Reader { data }
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        if self.data.len() < len {
+            return Err(CorruptDataset);
+        }
+        let (bytes, rest) = self.data.split_at(len);
+        self.data = rest;
+        Ok(bytes)
+    }
+
+    fn rest(self) -> &'a [u8] {
+        self.data
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+
+    fn varint(&mut self) -> Result<u64> {
+        let mut result = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.bytes(1)?[0];
+            result |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result);
+            }
+        }
+        Err(CorruptDataset)
+    }
+
+    fn signed_varint(&mut self) -> Result<i64> {
+        let value = self.varint()?;
+        Ok((value >> 1) as i64 ^ -((value & 1) as i64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_embedded_dataset() {
+        let dataset = Dataset::get().unwrap();
+        assert_eq!(dataset.tables.len(), 692);
+        assert_eq!(dataset.names.len(), 1409);
+        assert_eq!(dataset.names[0].name, "ibm-1285_P100-1996");
+    }
+
+    #[test]
+    fn unpacks_every_table() {
+        let dataset = Dataset::get().unwrap();
+        for table in &dataset.tables {
+            table.charmap().unwrap();
+        }
+    }
+
+    fn table(name: &str) -> &'static CharMap {
+        let dataset = Dataset::get().unwrap();
+        let entry = dataset
+            .names
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        dataset.tables[entry.table].charmap().unwrap()
+    }
+
+    fn decode(map: &CharMap, input: &[u8]) -> String {
+        let mut output = vec![0; map.decode_capacity(input.len())];
+        let (consumed, decoded) = map.decode_prefix(input, true, &mut output).unwrap();
+        assert_eq!(consumed, input.len());
+        decoded.to_owned()
+    }
+
+    #[test]
+    fn decodes_and_encodes_shift_jis() {
+        let map = table("shift_jis");
+        assert_eq!(decode(map, b"\x93\xfa\x96\x7b\x8c\xea"), "日本語");
+        let mut encoded = Vec::new();
+        map.encode("日本語".as_bytes(), &mut encoded).unwrap();
+        assert_eq!(encoded, b"\x93\xfa\x96\x7b\x8c\xea");
+    }
+
+    #[test]
+    fn decodes_four_byte_gb18030() {
+        let map = table("gb18030");
+        let mut encoded = Vec::new();
+        map.encode("aĀb".as_bytes(), &mut encoded).unwrap();
+        assert_eq!(encoded.len(), 6);
+        assert_eq!(decode(map, &encoded), "aĀb");
+    }
+
+    #[test]
+    fn keeps_tables_small_until_they_are_used() {
+        assert!(std::mem::size_of::<EncodingTable>() < 256);
+    }
+
+    #[test]
+    fn rejects_a_truncated_dataset() {
+        assert_eq!(Dataset::parse(&DATASET[..100]).unwrap_err(), CorruptDataset);
+        assert_eq!(Dataset::parse(b"DKENC002").unwrap_err(), CorruptDataset);
+    }
+
+    #[test]
+    fn rejects_a_corrupt_frame() {
+        let mut dataset = Dataset::parse(DATASET).unwrap();
+        let table = &mut dataset.tables[0];
+        table.frame = &table.frame[..table.frame.len() / 2];
+        assert_eq!(table.charmap().unwrap_err(), CorruptDataset);
+    }
+}

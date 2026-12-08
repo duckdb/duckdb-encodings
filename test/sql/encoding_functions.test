@@ -21,10 +21,11 @@ SELECT system.encodings.shift_jis('\x93\xFA\x96'::BLOB, false)
 ----
 {'decoded': 日, 'consumed': 2}
 
-query I
-SELECT system.encodings.shift_jis('\x93\xFA\x96'::BLOB, true).consumed
+# at the end of the stream, an incomplete trailing character has no mapping
+statement error
+SELECT system.encodings.shift_jis('\x93\xFA\x96'::BLOB, true)
 ----
-3
+Could not decode the byte 0x96 at byte 2 in shift_jis
 
 # the names are case insensitive and the aliases share the table of the encoding
 query I

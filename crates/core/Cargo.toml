@@ -1,0 +1,9 @@
+[package]
+name = "encodings_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+duckdb-neo.workspace = true
+zstd.workspace = true

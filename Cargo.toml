@@ -1,0 +1,20 @@
+[workspace]
+members = ["crates/core", "crates/native", "crates/wasm"]
+default-members = ["crates/native"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# The neo-to-2.1 branch targets DuckDB main; its bundled bindings lag behind it, so the bindings are generated from
+# the DuckDB headers that .cargo/config.toml points at.
+duckdb-neo = { git = "https://github.com/okruitho/duckdb-rs", rev = "506781c381f9b4715d9e07d47e68cfd1564e0101", default-features = false, features = ["build-extension", "buildtime-bindgen"] }
+encodings_core = { path = "crates/core" }
+zstd = { version = "0.14.5", default-features = false }
+
+[profile.release]
+lto = true
+strip = true
