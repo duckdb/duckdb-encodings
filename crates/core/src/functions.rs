@@ -23,7 +23,7 @@ use duckdb_neo::{
     vector::{RowWriter, Unknown, Vector},
 };
 
-use crate::charmap::CharMap;
+use crate::charmap::{CharMap, UnmappedByte};
 use crate::dataset::{CorruptDataset, Dataset, EncodingTable};
 
 /// The schema of the system catalog that holds the functions of the encodings.
@@ -42,8 +42,35 @@ impl Encoding {
     }
 }
 
+#[cold]
 fn corrupt(error: CorruptDataset) -> Error {
     Error::invalid_input(error.to_string())
+}
+
+#[cold]
+fn unmapped_byte(encoding: Encoding, unmapped: UnmappedByte) -> Error {
+    Error::invalid_input(format!(
+        "Could not decode the byte 0x{:02X} at byte {} in {}",
+        unmapped.byte, unmapped.offset, encoding.name
+    ))
+}
+
+#[cold]
+fn unencodable(encoding: Encoding, offset: usize) -> Error {
+    Error::invalid_input(format!(
+        "Could not encode the character at byte {offset} in {}",
+        encoding.name
+    ))
+}
+
+#[cold]
+fn string_too_long() -> Error {
+    Error::invalid_input("The decoded string exceeds the maximum string length")
+}
+
+#[cold]
+fn missing_buffer() -> Error {
+    Error::invalid_input("the buffer of the worker is missing")
 }
 
 /// The result of the streaming overload.
@@ -136,19 +163,11 @@ fn decode<'b>(
     buffer: &'b mut Vec<u8>,
 ) -> Result<(usize, &'b str)> {
     buffer.resize(charmap.decode_capacity(input.len()), 0);
-    let (consumed, decoded) =
-        charmap
-            .decode_prefix(input, is_last, buffer)
-            .map_err(|unmapped| {
-                Error::invalid_input(format!(
-                    "Could not decode the byte 0x{:02X} at byte {} in {}",
-                    unmapped.byte, unmapped.offset, encoding.name
-                ))
-            })?;
+    let (consumed, decoded) = charmap
+        .decode_prefix(input, is_last, buffer)
+        .map_err(|unmapped| unmapped_byte(encoding, unmapped))?;
     if u32::try_from(decoded.len()).is_err() {
-        return Err(Error::invalid_input(
-            "The decoded string exceeds the maximum string length",
-        ));
+        return Err(string_too_long());
     }
     Ok((consumed, decoded))
 }
@@ -165,7 +184,7 @@ macro_rules! init_buffer {
 }
 
 fn buffer(init_data: Option<&mut Vec<u8>>) -> Result<&mut Vec<u8>> {
-    init_data.ok_or_else(|| Error::invalid_input("the buffer of the worker is missing"))
+    init_data.ok_or_else(missing_buffer)
 }
 
 struct DecodeAll(Encoding);
@@ -209,12 +228,16 @@ impl ScalarCallbacks for DecodeAll {
         output: Vector<'_, Unknown>,
     ) -> Result<()> {
         let charmap = self.0.charmap()?;
-        let mut output = output.cast::<String>()?;
-        output.set_size(vectors.row_count()?)?;
-        let input = vectors.get_vector_at::<BlobValue>(0)?;
-        let mut writer = output.writer()?;
         let buffer = buffer(init_data)?;
-        for (row, blob) in input.reader()?.iter().enumerate() {
+
+        let rows = vectors.row_count()?;
+        let input = vectors.get_vector_at::<BlobValue>(0)?.reader()?;
+
+        let mut output = output.cast::<String>()?;
+        output.set_size(rows)?;
+        let mut writer = output.writer()?;
+
+        for (row, blob) in input.iter().enumerate() {
             let Some(blob) = blob else {
                 writer.set_null(row)?;
                 continue;
@@ -239,13 +262,16 @@ impl ScalarCallbacks for DecodeStream {
         output: Vector<'_, Unknown>,
     ) -> Result<()> {
         let charmap = self.0.charmap()?;
+        let buffer = buffer(init_data)?;
+
         let rows = vectors.row_count()?;
-        let mut output = output.cast::<StreamResult>()?;
-        output.set_size(rows)?;
         let input = vectors.get_vector_at::<BlobValue>(0)?.reader()?;
         let is_last = vectors.get_vector_at::<bool>(1)?.reader()?;
+
+        let mut output = output.cast::<StreamResult>()?;
+        output.set_size(rows)?;
         let mut writer = output.row_writer()?;
-        let buffer = buffer(init_data)?;
+
         for row in 0..rows {
             let (Some(blob), Some(&last)) = (input.get(row)?, is_last.get(row)?) else {
                 writer.set_null(row)?;
@@ -273,23 +299,24 @@ impl ScalarCallbacks for Encode {
         output: Vector<'_, Unknown>,
     ) -> Result<()> {
         let charmap = self.0.charmap()?;
-        let mut output = output.cast::<BlobValue>()?;
-        output.set_size(vectors.row_count()?)?;
-        let input = vectors.get_vector_at::<Varchar>(0)?;
-        let mut writer = output.writer()?;
         let buffer = buffer(init_data)?;
-        for (row, string) in input.reader()?.iter().enumerate() {
+
+        let rows = vectors.row_count()?;
+        let input = vectors.get_vector_at::<Varchar>(0)?.reader()?;
+
+        let mut output = output.cast::<BlobValue>()?;
+        output.set_size(rows)?;
+        let mut writer = output.writer()?;
+
+        for (row, string) in input.iter().enumerate() {
             let Some(string) = string else {
                 writer.set_null(row)?;
                 continue;
             };
             buffer.clear();
-            charmap.encode(string, buffer).map_err(|offset| {
-                Error::invalid_input(format!(
-                    "Could not encode the character at byte {offset} in {}",
-                    self.0.name
-                ))
-            })?;
+            charmap
+                .encode(string, buffer)
+                .map_err(|offset| unencodable(self.0, offset))?;
             writer.set(row, buffer)?;
         }
         Ok(())

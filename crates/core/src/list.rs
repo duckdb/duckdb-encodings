@@ -106,20 +106,32 @@ impl DataSourceCallbacks for EncodingsScan {
         _exec_info: ExecInfo<'_>,
     ) -> Result<()> {
         let mut offset = offset
-            .ok_or_else(|| Error::invalid_input("the scan state is missing"))?
+            .ok_or_else(missing_state)?
             .lock()
-            .map_err(|_| Error::invalid_input("the scan state is poisoned"))?;
+            .map_err(|_| poisoned_state())?;
+
         let count = (self.rows.len() - *offset).min(output.capacity()?);
         let rows = &self.rows[*offset..*offset + count];
         *offset += count;
 
         let [name, max_input_bytes, max_output_bytes, map_size] =
             output.get_vector_array_mut([0, 1, 2, 3])?;
+
         write_column::<String>(name, rows, |row| &row.name)?;
         write_column::<i64>(max_input_bytes, rows, |row| &row.max_input_bytes)?;
         write_column::<i64>(max_output_bytes, rows, |row| &row.max_output_bytes)?;
         write_column::<i64>(map_size, rows, |row| &row.map_size)
     }
+}
+
+#[cold]
+fn missing_state() -> Error {
+    Error::invalid_input("the scan state is missing")
+}
+
+#[cold]
+fn poisoned_state() -> Error {
+    Error::invalid_input("the scan state is poisoned")
 }
 
 fn write_column<T: WritableNativeElement>(
