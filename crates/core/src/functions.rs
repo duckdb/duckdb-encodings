@@ -20,7 +20,7 @@ use duckdb_neo::{
     scalar::{ScalarBindCallbacks, ScalarCallbacks, ScalarFunctionBuilder, ScalarInitCallbacks},
     signature::{FunctionParameter, SignatureBuilder},
     types::{BlobValue, Varchar},
-    vector::{RowWriter, Unknown, Vector},
+    vector::{CombinedVectorIterator, RowWriter, Unknown, Vector},
 };
 
 use crate::charmap::{CharMap, UnmappedByte};
@@ -265,19 +265,21 @@ impl ScalarCallbacks for DecodeStream {
         let buffer = buffer(init_data)?;
 
         let rows = vectors.row_count()?;
-        let input = vectors.get_vector_at::<BlobValue>(0)?.reader()?;
-        let is_last = vectors.get_vector_at::<bool>(1)?.reader()?;
+        let input = CombinedVectorIterator::new((
+            vectors.get_vector_at::<BlobValue>(0)?.reader()?,
+            vectors.get_vector_at::<bool>(1)?.reader()?,
+        ))?;
 
         let mut output = output.cast::<StreamResult>()?;
         output.set_size(rows)?;
         let mut writer = output.row_writer()?;
 
-        for row in 0..rows {
-            let (Some(blob), Some(&last)) = (input.get(row)?, is_last.get(row)?) else {
+        for (row, (blob, is_last)) in input.enumerate() {
+            let (Some(blob), Some(&is_last)) = (blob, is_last) else {
                 writer.set_null(row)?;
                 continue;
             };
-            let (consumed, decoded) = decode(self.0, charmap, blob, last, buffer)?;
+            let (consumed, decoded) = decode(self.0, charmap, blob, is_last, buffer)?;
             writer.decoded.set(row, decoded)?;
             writer.consumed.set(row, &(consumed as i64))?;
             writer.set_valid(row)?;
