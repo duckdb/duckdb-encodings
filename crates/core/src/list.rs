@@ -15,13 +15,14 @@ use duckdb_neo::{
     extension::Extension,
     signature::SignatureBuilder,
     table_function::{BindFunctionHandle, TableFunctionBuilder, TableFunctionCallbacks},
+    vector::{Unknown, Vector, WritableNativeElement},
 };
 
 use crate::dataset::Dataset;
 use crate::functions::function_name;
 
 /// A row of `duckdb_encodings()`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct EncodingRow {
     /// The encoding name, as accepted by `read_csv(encoding := ...)`
     name: String,
@@ -33,11 +34,15 @@ struct EncodingRow {
     map_size: i64,
 }
 
-struct DuckDBEncodings {
+/// Declares the columns; the rows come from [`EncodingsScan`].
+struct DuckDBEncodings;
+
+/// Emits the rows, a chunk at a time.
+struct EncodingsScan {
     rows: Vec<EncodingRow>,
 }
 
-impl DuckDBEncodings {
+impl EncodingsScan {
     fn new(dataset: &Dataset) -> Self {
         let mut rows: Vec<EncodingRow> = dataset
             .names
@@ -64,32 +69,29 @@ impl DuckDBEncodings {
             });
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
-        DuckDBEncodings { rows }
+        EncodingsScan { rows }
     }
 }
 
 impl TableFunctionCallbacks for DuckDBEncodings {
-    type BindData = Vec<EncodingRow>;
+    type BindData = ();
 
     fn bind(
         &self,
         context: &Context,
         _arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
-    ) -> Result<Self::BindData> {
+    ) -> Result<()> {
         bind_handle.add_result_column("name", &String::logical_type(context)?)?;
         for column in ["max_input_bytes", "max_output_bytes", "map_size"] {
             bind_handle.add_result_column(column, &i64::logical_type(context)?)?;
         }
-        Ok(self.rows.clone())
+        Ok(())
     }
 }
 
-/// Emits the rows of the bind data, a chunk at a time.
-struct EncodingsScan;
-
 impl DataSourceCallbacks for EncodingsScan {
-    type BindData = Vec<EncodingRow>;
+    type BindData = ();
     /// The number of rows emitted so far
     type GlobalState = Mutex<usize>;
     type LocalState = ();
@@ -97,7 +99,7 @@ impl DataSourceCallbacks for EncodingsScan {
     fn exec(
         &self,
         _context: &Context,
-        rows: &Self::BindData,
+        _bind_data: &(),
         _local_state: Option<&mut ()>,
         offset: Option<&Self::GlobalState>,
         output: &mut DataChunk<'_>,
@@ -107,42 +109,38 @@ impl DataSourceCallbacks for EncodingsScan {
             .ok_or_else(|| Error::invalid_input("the scan state is missing"))?
             .lock()
             .map_err(|_| Error::invalid_input("the scan state is poisoned"))?;
-        let count = (rows.len() - *offset).min(output.capacity()?);
-        let rows = &rows[*offset..*offset + count];
+        let count = (self.rows.len() - *offset).min(output.capacity()?);
+        let rows = &self.rows[*offset..*offset + count];
         *offset += count;
 
         let [name, max_input_bytes, max_output_bytes, map_size] =
             output.get_vector_array_mut([0, 1, 2, 3])?;
-        let mut name = name.cast::<String>()?;
-        name.set_size(count)?;
-        let mut writer = name.writer()?;
-        for (index, row) in rows.iter().enumerate() {
-            writer.set(index, &row.name)?;
-        }
-        for (vector, value) in [
-            (
-                max_input_bytes,
-                (|row: &EncodingRow| row.max_input_bytes) as fn(&EncodingRow) -> i64,
-            ),
-            (max_output_bytes, |row| row.max_output_bytes),
-            (map_size, |row| row.map_size),
-        ] {
-            let mut vector = vector.cast::<i64>()?;
-            vector.set_size(count)?;
-            let mut writer = vector.writer()?;
-            for (index, row) in rows.iter().enumerate() {
-                writer.set(index, &value(row))?;
-            }
-        }
-        Ok(())
+        write_column::<String>(name, rows, |row| &row.name)?;
+        write_column::<i64>(max_input_bytes, rows, |row| &row.max_input_bytes)?;
+        write_column::<i64>(max_output_bytes, rows, |row| &row.max_output_bytes)?;
+        write_column::<i64>(map_size, rows, |row| &row.map_size)
     }
+}
+
+fn write_column<T: WritableNativeElement>(
+    vector: Vector<'_, Unknown>,
+    rows: &[EncodingRow],
+    value: impl Fn(&EncodingRow) -> &T::Write,
+) -> Result<()> {
+    let mut vector = vector.cast::<T>()?;
+    vector.set_size(rows.len())?;
+    let mut writer = vector.writer()?;
+    for (index, row) in rows.iter().enumerate() {
+        writer.set(index, value(row))?;
+    }
+    Ok(())
 }
 
 impl DataSourceInitGlobalCallbacks for EncodingsScan {
     fn init_global(
         &self,
         _context: &Context,
-        _rows: &Self::BindData,
+        _bind_data: &(),
         _info: InitGlobalInfo<'_>,
     ) -> Result<Mutex<usize>> {
         Ok(Mutex::new(0))
@@ -153,8 +151,8 @@ pub fn register(extension: &Extension, dataset: &Dataset) -> Result<()> {
     TableFunctionBuilder::new(
         "duckdb_encodings",
         SignatureBuilder::new(),
-        DuckDBEncodings::new(dataset),
-        DataSourceBuilder::new(EncodingsScan).with_init_global(),
+        DuckDBEncodings,
+        DataSourceBuilder::new(EncodingsScan::new(dataset)).with_init_global(),
     )
     .register(extension)
 }
