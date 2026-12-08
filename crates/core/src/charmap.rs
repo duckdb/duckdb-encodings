@@ -77,26 +77,36 @@ pub struct CharMap {
     /// The maximum number of UTF-8 bytes one byte sequence decodes to.
     pub max_output_bytes: usize,
     entries: Vec<Entry>,
-    /// Per lead byte, the range of multi-byte entries that start with it
-    multi_begin: [u32; 256],
-    multi_end: [u32; 256],
-    /// What a byte that starts no multi-byte sequence decodes to: its single byte entry, or for ASCII the byte
-    /// itself. A length of 0 marks a byte without either.
-    single_value: [[u8; MAX_VALUE_LENGTH]; 256],
-    single_len: [u8; 256],
-    /// The ASCII bytes that decode to themselves
-    ascii_identity: [bool; 256],
-    /// The other ASCII bytes, broadcast to every byte of a word. Runs of ASCII are copied 8 bytes at a time if
-    /// there are only a few of them.
-    ascii_exceptions: [u64; 4],
-    ascii_exception_count: usize,
-    copy_ascii_words: bool,
-    /// Per lead byte that starts multi-byte sequences, the offset of its 256 slots in `pairs`
-    pair_offset: [u32; 256],
-    /// Per lead byte and second byte: 1 + the index of the two byte entry, or 0 if there is none, combined with
-    /// `STARTS_LONGER` if a longer sequence starts with the two bytes
-    pairs: Vec<u32>,
+    single: SingleBytes,
+    multi: MultiBytes,
+    ascii: AsciiRuns,
     encode_index: OnceLock<EncodeIndex>,
+}
+
+/// What a byte that starts no multi-byte sequence decodes to: its single byte entry, or for ASCII the byte itself.
+/// A length of 0 marks a byte without either.
+struct SingleBytes {
+    value: [[u8; MAX_VALUE_LENGTH]; 256],
+    len: [u8; 256],
+}
+
+/// The multi-byte entries: per lead byte the range of entries that start with it, and, per lead byte and second
+/// byte, 1 + the index of the two byte entry (or 0 if there is none), combined with `STARTS_LONGER` if a longer
+/// sequence starts with the two bytes. The 256 slots of a lead byte start at its `pair_offset` in `pairs`.
+struct MultiBytes {
+    begin: [u32; 256],
+    end: [u32; 256],
+    pair_offset: [u32; 256],
+    pairs: Vec<u32>,
+}
+
+/// The ASCII bytes that decode to themselves, and the other ASCII bytes, broadcast to every byte of a word. Runs of
+/// ASCII are copied 8 bytes at a time if there are only a few other ASCII bytes.
+struct AsciiRuns {
+    identity: [bool; 256],
+    exceptions: [u64; 4],
+    exception_count: usize,
+    copy_words: bool,
 }
 
 impl std::fmt::Debug for CharMap {
@@ -113,97 +123,27 @@ impl CharMap {
     /// The entries must be sorted by key, without duplicates.
     pub fn new(entries: Vec<Entry>) -> Self {
         debug_assert!(entries.windows(2).all(|pair| pair[0].key() < pair[1].key()));
-        let lookup_bytes = entries
-            .iter()
-            .map(|entry| entry.key().len())
-            .max()
-            .unwrap_or(1);
-        let max_output_bytes = entries
-            .iter()
-            .map(|entry| entry.value().len())
-            .max()
-            .unwrap_or(1);
-
-        let mut single = [None; 256];
-        let mut multi_begin = [0u32; 256];
-        let mut multi_end = [0u32; 256];
+        let mut lookup_bytes = 1;
+        let mut max_output_bytes = 1;
+        let mut single = SingleBytes::new();
+        let mut multi = MultiBytes::new();
         for (index, entry) in entries.iter().enumerate() {
-            let first = entry.key[0] as usize;
+            lookup_bytes = lookup_bytes.max(entry.key().len());
+            max_output_bytes = max_output_bytes.max(entry.value().len());
             if entry.key_len == 1 {
-                single[first] = Some(index);
-                continue;
-            }
-            // Sorted by key, so all multi-byte entries with the same first byte are contiguous
-            if multi_end[first] == multi_begin[first] {
-                multi_begin[first] = index as u32;
-            }
-            multi_end[first] = index as u32 + 1;
-        }
-        let has_multi = |byte: usize| multi_end[byte] > multi_begin[byte];
-
-        let mut single_value = [[0u8; MAX_VALUE_LENGTH]; 256];
-        let mut single_len = [1u8; 256];
-        let mut ascii_identity = [false; 256];
-        let mut ascii_exceptions = [0u64; 4];
-        let mut exception_count = 0;
-        for byte in 0..256 {
-            match single[byte] {
-                Some(index) => {
-                    let value = entries[index].value();
-                    single_value[byte][..value.len()].copy_from_slice(value);
-                    single_len[byte] = value.len() as u8;
-                }
-                None if byte < 0x80 => single_value[byte][0] = byte as u8,
-                None => single_len[byte] = 0,
-            }
-            if byte >= 0x80 {
-                continue;
-            }
-            if !has_multi(byte) && single_len[byte] == 1 && single_value[byte][0] == byte as u8 {
-                ascii_identity[byte] = true;
+                single.add(entry);
             } else {
-                if exception_count < ascii_exceptions.len() {
-                    ascii_exceptions[exception_count] = LOW_BITS * byte as u64;
-                }
-                exception_count += 1;
+                multi.add(index as u32, entry);
             }
         }
-        let copy_ascii_words = exception_count <= ascii_exceptions.len();
-
-        let mut pair_offset = [0u32; 256];
-        let mut pairs = vec![0u32];
-        for first in 0..256 {
-            if !has_multi(first) {
-                continue;
-            }
-            let offset = pairs.len();
-            pair_offset[first] = offset as u32;
-            pairs.resize(offset + 256, 0);
-            for index in multi_begin[first]..multi_end[first] {
-                let entry = &entries[index as usize];
-                let slot = &mut pairs[offset + entry.key[1] as usize];
-                if entry.key_len > 2 {
-                    *slot |= STARTS_LONGER;
-                } else if *slot & !STARTS_LONGER == 0 {
-                    *slot |= index + 1;
-                }
-            }
-        }
-
+        let ascii = AsciiRuns::new(&single, &multi);
         CharMap {
             lookup_bytes,
             max_output_bytes,
             entries,
-            multi_begin,
-            multi_end,
-            single_value,
-            single_len,
-            ascii_identity,
-            ascii_exceptions,
-            ascii_exception_count: if copy_ascii_words { exception_count } else { 0 },
-            copy_ascii_words,
-            pair_offset,
-            pairs,
+            single,
+            multi,
+            ascii,
             encode_index: OnceLock::new(),
         }
     }
@@ -233,27 +173,19 @@ impl CharMap {
         let mut pos = 0;
         let mut out = 0;
         while pos < decode_end {
-            let first = input[pos] as usize;
-            if self.ascii_identity[first] {
-                if self.copy_ascii_words {
-                    while pos + 8 <= decode_end {
-                        let word: [u8; 8] = input[pos..pos + 8].try_into().unwrap();
-                        if !self.is_identity_word(u64::from_ne_bytes(word)) {
-                            break;
-                        }
-                        output[out..out + 8].copy_from_slice(&word);
-                        pos += 8;
-                        out += 8;
-                    }
-                }
-                while pos < decode_end && self.ascii_identity[input[pos] as usize] {
-                    output[out] = input[pos];
-                    pos += 1;
-                    out += 1;
-                }
+            let first = input[pos];
+            if self.ascii.identity[first as usize] {
+                let len = self
+                    .ascii
+                    .copy_run(&input[pos..decode_end], &mut output[out..]);
+                pos += len;
+                out += len;
                 continue;
             }
-            match self.match_multi_byte(&input[pos..]) {
+            match self
+                .multi
+                .find(&self.entries, self.lookup_bytes, &input[pos..])
+            {
                 Some((entry, key_len)) => {
                     let value = entry.value();
                     output[out..out + value.len()].copy_from_slice(value);
@@ -261,15 +193,15 @@ impl CharMap {
                     pos += key_len;
                 }
                 None => {
-                    let len = self.single_len[first] as usize;
-                    if len == 0 {
+                    let value = self.single.get(first);
+                    if value.is_empty() {
                         return Err(UnmappedByte {
                             offset: pos,
-                            byte: input[pos],
+                            byte: first,
                         });
                     }
-                    output[out..out + len].copy_from_slice(&self.single_value[first][..len]);
-                    out += len;
+                    output[out..out + value.len()].copy_from_slice(value);
+                    out += value.len();
                     pos += 1;
                 }
             }
@@ -278,44 +210,6 @@ impl CharMap {
         debug_assert!(std::str::from_utf8(decoded).is_ok());
         // SAFETY: the output only holds ASCII bytes and the UTF-8 encodings of the entries' characters.
         Ok((pos, unsafe { std::str::from_utf8_unchecked(decoded) }))
-    }
-
-    /// The longest multi-byte entry that `input` starts with.
-    fn match_multi_byte(&self, input: &[u8]) -> Option<(&Entry, usize)> {
-        let first = input[0] as usize;
-        let begin = self.multi_begin[first] as usize;
-        let end = self.multi_end[first] as usize;
-        if begin == end || input.len() < 2 {
-            return None;
-        }
-        let pair = self.pairs[self.pair_offset[first] as usize + input[1] as usize];
-        if pair & STARTS_LONGER != 0 {
-            let candidates = &self.entries[begin..end];
-            for len in (3..=self.lookup_bytes.min(input.len())).rev() {
-                let key = &input[..len];
-                if let Ok(index) = candidates.binary_search_by(|entry| entry.key().cmp(key)) {
-                    return Some((&candidates[index], len));
-                }
-            }
-        }
-        match pair & !STARTS_LONGER {
-            0 => None,
-            index => Some((&self.entries[index as usize - 1], 2)),
-        }
-    }
-
-    /// Whether all 8 bytes of the word are ASCII that decodes to itself.
-    fn is_identity_word(&self, word: u64) -> bool {
-        if word & HIGH_BITS != 0 {
-            return false;
-        }
-        // Whether a byte of the word equals an exception, see "Determine if a word has a zero byte"
-        self.ascii_exceptions[..self.ascii_exception_count]
-            .iter()
-            .all(|exception| {
-                let diff = word ^ exception;
-                diff.wrapping_sub(LOW_BITS) & !diff & HIGH_BITS == 0
-            })
     }
 
     /// Builds the index `encode` looks up characters with, if that has not happened yet.
@@ -367,6 +261,150 @@ impl CharMap {
             pages.shrink_to_fit();
             EncodeIndex { page_of, pages }
         })
+    }
+}
+
+impl SingleBytes {
+    fn new() -> Self {
+        let mut single = SingleBytes {
+            value: [[0; MAX_VALUE_LENGTH]; 256],
+            len: [0; 256],
+        };
+        for byte in 0..0x80 {
+            single.value[byte][0] = byte as u8;
+            single.len[byte] = 1;
+        }
+        single
+    }
+
+    fn add(&mut self, entry: &Entry) {
+        let byte = entry.key[0] as usize;
+        let value = entry.value();
+        self.value[byte] = [0; MAX_VALUE_LENGTH];
+        self.value[byte][..value.len()].copy_from_slice(value);
+        self.len[byte] = value.len() as u8;
+    }
+
+    #[inline(always)]
+    fn get(&self, byte: u8) -> &[u8] {
+        &self.value[byte as usize][..self.len[byte as usize] as usize]
+    }
+}
+
+impl MultiBytes {
+    fn new() -> Self {
+        MultiBytes {
+            begin: [0; 256],
+            end: [0; 256],
+            pair_offset: [0; 256],
+            pairs: vec![0],
+        }
+    }
+
+    #[inline(always)]
+    fn starts_sequences(&self, byte: u8) -> bool {
+        self.end[byte as usize] > self.begin[byte as usize]
+    }
+
+    fn add(&mut self, index: u32, entry: &Entry) {
+        let first = entry.key[0] as usize;
+        // The entries come in key order, so the entries of a lead byte come one after the other
+        if !self.starts_sequences(entry.key[0]) {
+            self.begin[first] = index;
+            self.pair_offset[first] = self.pairs.len() as u32;
+            self.pairs.resize(self.pairs.len() + 256, 0);
+        }
+        self.end[first] = index + 1;
+        let slot = &mut self.pairs[self.pair_offset[first] as usize + entry.key[1] as usize];
+        if entry.key_len > 2 {
+            *slot |= STARTS_LONGER;
+        } else if *slot & !STARTS_LONGER == 0 {
+            *slot |= index + 1;
+        }
+    }
+
+    #[inline(always)]
+    fn find<'e>(
+        &self,
+        entries: &'e [Entry],
+        lookup_bytes: usize,
+        input: &[u8],
+    ) -> Option<(&'e Entry, usize)> {
+        let first = input[0] as usize;
+        if !self.starts_sequences(input[0]) || input.len() < 2 {
+            return None;
+        }
+        let pair = self.pairs[self.pair_offset[first] as usize + input[1] as usize];
+        if pair & STARTS_LONGER != 0 {
+            let candidates = &entries[self.begin[first] as usize..self.end[first] as usize];
+            for len in (3..=lookup_bytes.min(input.len())).rev() {
+                let key = &input[..len];
+                if let Ok(index) = candidates.binary_search_by(|entry| entry.key().cmp(key)) {
+                    return Some((&candidates[index], len));
+                }
+            }
+        }
+        match pair & !STARTS_LONGER {
+            0 => None,
+            index => Some((&entries[index as usize - 1], 2)),
+        }
+    }
+}
+
+impl AsciiRuns {
+    fn new(single: &SingleBytes, multi: &MultiBytes) -> Self {
+        let mut ascii = AsciiRuns {
+            identity: [false; 256],
+            exceptions: [0; 4],
+            exception_count: 0,
+            copy_words: false,
+        };
+        let mut exception_count = 0;
+        for byte in 0..0x80u8 {
+            if !multi.starts_sequences(byte) && single.get(byte) == [byte] {
+                ascii.identity[byte as usize] = true;
+                continue;
+            }
+            if exception_count < ascii.exceptions.len() {
+                ascii.exceptions[exception_count] = LOW_BITS * byte as u64;
+            }
+            exception_count += 1;
+        }
+        ascii.copy_words = exception_count <= ascii.exceptions.len();
+        ascii.exception_count = if ascii.copy_words { exception_count } else { 0 };
+        ascii
+    }
+
+    #[inline(always)]
+    fn copy_run(&self, input: &[u8], output: &mut [u8]) -> usize {
+        let mut pos = 0;
+        if self.copy_words {
+            while pos + 8 <= input.len() {
+                let word: [u8; 8] = input[pos..pos + 8].try_into().unwrap();
+                if !self.is_identity_word(u64::from_ne_bytes(word)) {
+                    break;
+                }
+                output[pos..pos + 8].copy_from_slice(&word);
+                pos += 8;
+            }
+        }
+        while pos < input.len() && self.identity[input[pos] as usize] {
+            output[pos] = input[pos];
+            pos += 1;
+        }
+        pos
+    }
+
+    #[inline(always)]
+    fn is_identity_word(&self, word: u64) -> bool {
+        // Whether a byte of the word equals an exception, see "Determine if a word has a zero byte"
+        word & HIGH_BITS == 0
+            && self.exceptions[..self.exception_count]
+                .iter()
+                .all(|exception| {
+                    let diff = word ^ exception;
+                    diff.wrapping_sub(LOW_BITS) & !diff & HIGH_BITS == 0
+                })
     }
 }
 
@@ -471,7 +509,7 @@ mod tests {
             .map(|(key, value)| (key.as_slice(), *value))
             .collect();
         let map = charmap(&pairs);
-        assert!(!map.copy_ascii_words);
+        assert!(!map.ascii.copy_words);
         assert_eq!(
             decode(&map, b"xxxxxxxxx012345", true),
             Ok((15, "xxxxxxxxxABCDEF".into()))
