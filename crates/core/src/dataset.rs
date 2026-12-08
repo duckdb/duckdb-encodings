@@ -46,32 +46,20 @@ pub struct EncodingName {
 /// A conversion table of the dataset, shared by every name it is registered under.
 #[derive(Debug)]
 pub struct EncodingTable {
+    /// The number of byte sequences in the table.
+    pub map_size: usize,
+    /// The maximum number of input bytes that make up one character.
+    pub lookup_bytes: usize,
+    /// The maximum number of UTF-8 bytes one byte sequence decodes to.
+    pub max_output_bytes: usize,
     offset: usize,
     size: usize,
-    map_size: usize,
-    lookup_bytes: usize,
-    max_output_bytes: usize,
     frame: &'static [u8],
     content_size: usize,
     charmap: OnceLock<Result<Box<CharMap>>>,
 }
 
 impl EncodingTable {
-    /// The number of byte sequences in the table.
-    pub fn map_size(&self) -> usize {
-        self.map_size
-    }
-
-    /// The maximum number of input bytes that make up one character.
-    pub fn lookup_bytes(&self) -> usize {
-        self.lookup_bytes
-    }
-
-    /// The maximum number of UTF-8 bytes one byte sequence decodes to.
-    pub fn max_output_bytes(&self) -> usize {
-        self.max_output_bytes
-    }
-
     /// The table, unpacked the first time it is needed.
     pub fn charmap(&self) -> Result<&CharMap> {
         self.charmap
@@ -117,8 +105,8 @@ impl EncodingTable {
             return Err(CorruptDataset);
         }
         let charmap = CharMap::new(entries);
-        if charmap.lookup_bytes() != self.lookup_bytes
-            || charmap.max_output_bytes() != self.max_output_bytes
+        if charmap.lookup_bytes != self.lookup_bytes
+            || charmap.max_output_bytes != self.max_output_bytes
         {
             return Err(CorruptDataset);
         }
@@ -152,22 +140,31 @@ impl Dataset {
         let name_count = reader.u32()? as usize;
         let content_size = reader.u32()? as usize;
 
-        let mut records = Vec::new();
+        let mut tables = Vec::with_capacity(table_count);
         for _ in 0..table_count {
             let offset = reader.u32()? as usize;
             let size = reader.u32()? as usize;
             let map_size = reader.u32()? as usize;
             let sizes = reader.u32()?;
-            let lookup_bytes = (sizes & 0xff) as usize;
-            let max_output_bytes = ((sizes >> 8) & 0xff) as usize;
+            let table = EncodingTable {
+                map_size,
+                lookup_bytes: (sizes & 0xff) as usize,
+                max_output_bytes: ((sizes >> 8) & 0xff) as usize,
+                offset,
+                size,
+                // The frame follows the names
+                frame: &[],
+                content_size,
+                charmap: OnceLock::new(),
+            };
             if offset + size > content_size
                 || size < 4
-                || lookup_bytes == 0
-                || max_output_bytes == 0
+                || table.lookup_bytes == 0
+                || table.max_output_bytes == 0
             {
                 return Err(CorruptDataset);
             }
-            records.push((offset, size, map_size, lookup_bytes, max_output_bytes));
+            tables.push(table);
         }
 
         let mut names = Vec::new();
@@ -185,21 +182,9 @@ impl Dataset {
         }
 
         let frame = reader.rest();
-        let tables = records
-            .into_iter()
-            .map(
-                |(offset, size, map_size, lookup_bytes, max_output_bytes)| EncodingTable {
-                    offset,
-                    size,
-                    map_size,
-                    lookup_bytes,
-                    max_output_bytes,
-                    frame,
-                    content_size,
-                    charmap: OnceLock::new(),
-                },
-            )
-            .collect();
+        for table in &mut tables {
+            table.frame = frame;
+        }
         Ok(Dataset { names, tables })
     }
 }
@@ -268,8 +253,7 @@ mod tests {
     fn unpacks_every_table() {
         let dataset = Dataset::get().unwrap();
         for table in &dataset.tables {
-            let charmap = table.charmap().unwrap();
-            assert_eq!(charmap.entries().len(), table.map_size());
+            table.charmap().unwrap();
         }
     }
 

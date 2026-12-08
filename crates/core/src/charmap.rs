@@ -1,9 +1,12 @@
 //! A conversion table of an encoding, with the indexes it is decoded and encoded with.
 //!
 //! Decoding prefers the longest byte sequence of the table that matches. An ASCII byte that starts no sequence is
-//! passed through as is, and any other such byte is an error, so decoding always produces valid UTF-8. Single bytes are found with one array lookup, runs of ASCII that decode to themselves are copied
-//! 8 bytes at a time, and two byte sequences have a lookup table per lead byte; longer sequences are searched among
-//! the entries that share their lead byte.
+//! passed through as is, and any other such byte is an error, so decoding always produces valid UTF-8. Single bytes
+//! are found with one array lookup, runs of ASCII that decode to themselves are copied 8 bytes at a time, and two
+//! byte sequences have a lookup table per lead byte; longer sequences are searched among the entries that share
+//! their lead byte, if a lookup table marks that one can start there.
+//!
+//! Encoding looks the code point up in a table with a page per 256 code points that are used.
 
 use std::sync::OnceLock;
 
@@ -69,9 +72,11 @@ struct EncodeIndex {
 
 /// A conversion table: its entries, sorted by key, and what decoding and encoding look them up with.
 pub struct CharMap {
+    /// The maximum number of input bytes that make up one character.
+    pub lookup_bytes: usize,
+    /// The maximum number of UTF-8 bytes one byte sequence decodes to.
+    pub max_output_bytes: usize,
     entries: Vec<Entry>,
-    lookup_bytes: usize,
-    max_output_bytes: usize,
     /// Per lead byte, the range of multi-byte entries that start with it
     multi_begin: [u32; 256],
     multi_end: [u32; 256],
@@ -186,9 +191,9 @@ impl CharMap {
         }
 
         CharMap {
-            entries,
             lookup_bytes,
             max_output_bytes,
+            entries,
             multi_begin,
             multi_end,
             single_value,
@@ -201,20 +206,6 @@ impl CharMap {
             pairs,
             encode_index: OnceLock::new(),
         }
-    }
-
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-
-    /// The maximum number of input bytes that make up one character.
-    pub fn lookup_bytes(&self) -> usize {
-        self.lookup_bytes
-    }
-
-    /// The maximum number of UTF-8 bytes one byte sequence decodes to.
-    pub fn max_output_bytes(&self) -> usize {
-        self.max_output_bytes
     }
 
     /// The output size `decode_prefix` needs for `input_len` bytes.
@@ -292,14 +283,9 @@ impl CharMap {
     /// The longest multi-byte entry that `input` starts with.
     fn match_multi_byte(&self, input: &[u8]) -> Option<(&Entry, usize)> {
         let first = input[0] as usize;
-        let (begin, end) = (
-            self.multi_begin[first] as usize,
-            self.multi_end[first] as usize,
-        );
-        if begin == end {
-            return None;
-        }
-        if input.len() < 2 {
+        let begin = self.multi_begin[first] as usize;
+        let end = self.multi_end[first] as usize;
+        if begin == end || input.len() < 2 {
             return None;
         }
         let pair = self.pairs[self.pair_offset[first] as usize + input[1] as usize];

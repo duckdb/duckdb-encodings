@@ -18,7 +18,7 @@ use duckdb_neo::{
     vector::{Unknown, Vector, WritableNativeElement},
 };
 
-use crate::dataset::Dataset;
+use crate::dataset::{Dataset, EncodingName, EncodingTable};
 
 /// A row of `duckdb_encodings()`.
 #[derive(Debug)]
@@ -31,6 +31,17 @@ struct EncodingRow {
     max_output_bytes: i64,
     /// The number of byte sequences in the conversion table (0 for DuckDB's built-in decoders)
     map_size: i64,
+}
+
+impl From<(&EncodingName, &EncodingTable)> for EncodingRow {
+    fn from((name, table): (&EncodingName, &EncodingTable)) -> Self {
+        EncodingRow {
+            name: name.name.to_lowercase(),
+            max_input_bytes: table.lookup_bytes as i64,
+            max_output_bytes: table.max_output_bytes as i64,
+            map_size: table.map_size as i64,
+        }
+    }
 }
 
 /// Declares the columns; the rows come from [`EncodingsScan`].
@@ -46,15 +57,7 @@ impl EncodingsScan {
         let mut rows: Vec<EncodingRow> = dataset
             .names
             .iter()
-            .map(|name| {
-                let table = &dataset.tables[name.table];
-                EncodingRow {
-                    name: name.name.to_lowercase(),
-                    max_input_bytes: table.lookup_bytes() as i64,
-                    max_output_bytes: table.max_output_bytes() as i64,
-                    map_size: table.map_size() as i64,
-                }
-            })
+            .map(|name| EncodingRow::from((name, &dataset.tables[name.table])))
             .collect();
         // The encodings DuckDB provides itself, which have no conversion table
         for (name, max_input_bytes, max_output_bytes) in
