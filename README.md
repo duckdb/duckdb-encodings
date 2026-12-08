@@ -34,7 +34,7 @@ The extension is written in Rust on top of [duckdb-neo](https://github.com/okrui
 - `crates/wasm` (`encodings_wasm`): the same entrypoint as a Wasm `staticlib`.
 
 ### Generating Encoding Maps
-The conversion tables of all encodings are generated from the Unicode data, which is inlined in the `third_party` folder. They are stored in a single dataset, `crates/core/src/encodings_dataset.bin`, which holds all tables (similar tables are stored once, and all of them are compressed together with ZSTD) and the names they are registered under; `crates/core/src/encodings_dataset.manifest` lists its contents in a readable form. The extension unpacks a table the first time one of its encodings is used. Any changes to these files should be made by modifying the `scripts/converter.py` script, rather than editing the files manually.
+The conversion tables of all encodings are generated from the Unicode data, which is inlined in the `third_party` folder. They are stored in a single dataset, `crates/core/data/encodings_dataset.bin`, which holds all tables (similar tables are stored once, and all of them are compressed together with ZSTD) and the names they are registered under; `crates/core/data/encodings_dataset.manifest` lists its contents in a readable form. The extension unpacks a table the first time one of its encodings is used. Any changes to these files should be made by modifying the `scripts/converter.py` script, rather than editing the files manually.
 If it's necessary to regenerate the dataset (e.g., due to a bug fix in the replacement maps), simply run the following, which needs the `zstandard` Python package or the `zstd` command line tool:
 ```bash
 python scripts/converter.py

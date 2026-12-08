@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use crate::charmap::{CharMap, Entry, MAX_KEY_LENGTH};
 
-const DATASET: &[u8] = include_bytes!("encodings_dataset.bin");
+const DATASET: &[u8] = include_bytes!("../data/encodings_dataset.bin");
 const MAGIC: &[u8] = b"DKENC001";
 
 /// The dataset is not in the expected format.
