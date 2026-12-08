@@ -19,7 +19,7 @@ use duckdb_neo::{
 };
 
 use crate::dataset::Dataset;
-use crate::functions::function_name;
+use crate::scalar_functions::function_name;
 
 /// A row of `duckdb_encodings()`.
 #[derive(Debug)]

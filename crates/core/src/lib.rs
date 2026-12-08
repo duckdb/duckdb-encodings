@@ -8,13 +8,13 @@ use duckdb_neo::{Result, error::Error, extension::Extension};
 
 pub mod charmap;
 pub mod dataset;
-pub mod functions;
-mod list;
+mod list_encodings;
+pub mod scalar_functions;
 
 /// Registers the functions of every encoding and `duckdb_encodings()`.
 pub fn register(extension: &Extension) -> Result<()> {
     let dataset =
         dataset::Dataset::get().map_err(|error| Error::invalid_input(error.to_string()))?;
-    functions::register(extension, dataset)?;
-    list::register(extension, dataset)
+    scalar_functions::register(extension, dataset)?;
+    list_encodings::register(extension, dataset)
 }
