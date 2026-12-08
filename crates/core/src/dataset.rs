@@ -73,6 +73,7 @@ impl EncodingTable {
         let size = reader.u32()? as usize;
         let map_size = reader.u32()? as usize;
         let sizes = reader.u32()?;
+
         let table = EncodingTable {
             map_size,
             lookup_bytes: (sizes & 0xff) as usize,
@@ -83,6 +84,7 @@ impl EncodingTable {
             content_size,
             charmap: OnceLock::new(),
         };
+
         if offset + size > content_size
             || size < 4
             || table.lookup_bytes == 0
@@ -99,9 +101,11 @@ impl EncodingTable {
         if content.len() != self.content_size {
             return Err(CorruptDataset);
         }
+
         let table = content
             .get(self.offset..self.offset + self.size)
             .ok_or(CorruptDataset)?;
+
         let charmap = CharMap::new(read_entries(table, self.map_size)?);
         if charmap.lookup_bytes != self.lookup_bytes
             || charmap.max_output_bytes != self.max_output_bytes
@@ -129,14 +133,17 @@ impl EncodingName {
 
 fn read_entries(table: &[u8], map_size: usize) -> Result<Vec<Entry>> {
     let mut reader = Reader::new(table);
+
     let key_deltas_size = reader.u32()? as usize;
     let key_lengths = reader.bytes(map_size)?;
     let mut key_deltas = Reader::new(reader.bytes(key_deltas_size)?);
     let mut value_deltas = reader;
 
     let mut entries = Vec::with_capacity(map_size);
+
     let mut key = 0i64;
     let mut value = 0i64;
+
     for &key_length in key_lengths {
         key = key.wrapping_add(key_deltas.signed_varint()?);
         value = value.wrapping_add(value_deltas.signed_varint()?);
@@ -182,15 +189,18 @@ impl Dataset {
         if reader.bytes(MAGIC.len())? != MAGIC {
             return Err(CorruptDataset);
         }
+
         let table_count = reader.u32()? as usize;
         let name_count = reader.u32()? as usize;
         let content_size = reader.u32()? as usize;
+
         let mut tables = (0..table_count)
             .map(|_| EncodingTable::read(&mut reader, content_size))
             .collect::<Result<Vec<_>>>()?;
         let names = (0..name_count)
             .map(|_| EncodingName::read(&mut reader, table_count))
             .collect::<Result<Vec<_>>>()?;
+
         // The frame follows the names
         let frame = reader.rest();
         for table in &mut tables {
