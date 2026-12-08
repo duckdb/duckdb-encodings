@@ -53,7 +53,7 @@ pub struct EncodingTable {
     max_output_bytes: usize,
     frame: &'static [u8],
     content_size: usize,
-    charmap: OnceLock<Result<CharMap>>,
+    charmap: OnceLock<Result<Box<CharMap>>>,
 }
 
 impl EncodingTable {
@@ -75,8 +75,8 @@ impl EncodingTable {
     /// The table, unpacked the first time it is needed.
     pub fn charmap(&self) -> Result<&CharMap> {
         self.charmap
-            .get_or_init(|| self.unpack())
-            .as_ref()
+            .get_or_init(|| self.unpack().map(Box::new))
+            .as_deref()
             .map_err(|error| *error)
     }
 
@@ -306,6 +306,11 @@ mod tests {
         map.encode("aĀb".as_bytes(), &mut encoded).unwrap();
         assert_eq!(encoded.len(), 6);
         assert_eq!(decode(map, &encoded), "aĀb");
+    }
+
+    #[test]
+    fn keeps_tables_small_until_they_are_used() {
+        assert!(std::mem::size_of::<EncodingTable>() < 256);
     }
 
     #[test]
